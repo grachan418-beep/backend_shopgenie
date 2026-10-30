@@ -714,11 +714,17 @@ class RegressionShopTests(TestCase):
             password="pass12345",
             role="SHOP_OWNER",
         )
+        self.draft_owner = User.objects.create_user(
+            email="draftowner@test.com",
+            username="draftowner",
+            password="pass12345",
+            role="SHOP_OWNER",
+        )
         self.published_shop = Shop.objects.create(
             owner=self.owner, name="Published Shop", status="PUBLISHED"
         )
         self.draft_shop = Shop.objects.create(
-            owner=self.owner, name="Draft Shop", status="DRAFT"
+            owner=self.draft_owner, name="Draft Shop", status="DRAFT"
         )
         self.client = APIClient()
 
@@ -757,7 +763,6 @@ class RegressionProductTests(TestCase):
             role="SHOP_OWNER",
         )
         self.shop = Shop.objects.create(owner=self.owner, name="Shop1", status="PUBLISHED")
-        self.product = Shop.objects.create(owner=self.owner, name="Shop1", status="PUBLISHED")
         # Use products models
         from products.models import Product
         self.pub_product = Product.objects.create(

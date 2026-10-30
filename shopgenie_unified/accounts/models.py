@@ -1,5 +1,7 @@
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
 from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
 from django.utils import timezone
 from .managers import CustomUserManager
 
@@ -50,6 +52,15 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     is_worker_active = models.BooleanField(default=True)
     can_view_invoices = models.BooleanField(default=True)
     can_confirm_bills = models.BooleanField(default=True)
+    can_view_products = models.BooleanField(default=True)
+    can_manage_inventory = models.BooleanField(default=True)
+    worker_name = models.CharField(max_length=150, blank=True, default="")
+    worker_phone = models.CharField(max_length=30, blank=True, default="")
+    worker_code_hash = models.CharField(max_length=256, blank=True, default="")
+    worker_code_version = models.PositiveIntegerField(default=1)
+    worker_last_login_at = models.DateTimeField(null=True, blank=True)
+    worker_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    worker_locked_until = models.DateTimeField(null=True, blank=True)
 
     objects = CustomUserManager()
 
@@ -58,6 +69,14 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
 
     class Meta:
         db_table = "shopgenie_users"
+        constraints = [
+            models.UniqueConstraint(
+                Lower("worker_name"),
+                "assigned_shop",
+                name="unique_worker_name_per_shop_ci",
+                condition=Q(role="SHOP_WORKER", worker_name__gt=""),
+            )
+        ]
 
     @property
     def is_owner(self):
@@ -77,3 +96,19 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return f"{self.email} [{self.role}]"
+
+
+class Notification(models.Model):
+    recipient = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name="notifications")
+    title = models.CharField(max_length=200)
+    message = models.TextField()
+    notification_type = models.CharField(max_length=50, default="INFO")
+    is_read = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_notifications"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Notification for {self.recipient.username}: {self.title}"

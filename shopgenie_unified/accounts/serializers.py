@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth.hashers import check_password
 from django.db import models, transaction
-from accounts.models import CustomUser, Shop
+from accounts.models import CustomUser, Shop, Notification
 from django.core.exceptions import ValidationError
 
 
@@ -93,3 +93,18 @@ class RegisterOwnerSerializer(serializers.Serializer):
             )
 
         return user, shop
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = [
+            "id",
+            "recipient",
+            "title",
+            "message",
+            "notification_type",
+            "is_read",
+            "created_at",
+        ]
+        read_only_fields = ["id", "recipient", "created_at"]

@@ -10,7 +10,12 @@ from .serializers import ProductPublicSerializer, ProductOwnerSerializer, Produc
 def is_owner_or_worker(user, shop):
     if user.is_owner and getattr(user, "owned_shop", None) == shop:
         return True
-    if user.is_worker and user.assigned_shop_id == shop.id and user.is_worker_active:
+    if (
+        user.is_worker
+        and user.assigned_shop_id == shop.id
+        and user.is_worker_active
+        and user.can_manage_inventory
+    ):
         return True
     return False
 
@@ -36,6 +41,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         qs = Product.objects.all()
         user = self.request.user
         if user.is_authenticated and (user.is_owner or user.is_worker):
+            if user.is_worker and not user.can_view_products:
+                return qs.none()
             shop = user.effective_shop
             if shop:
                 return qs.filter(shop=shop)

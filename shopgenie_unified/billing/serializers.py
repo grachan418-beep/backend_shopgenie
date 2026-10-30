@@ -5,9 +5,11 @@ from .models import Invoice, InvoiceItem
 
 
 class InvoiceItemSerializer(serializers.ModelSerializer):
+    unit = serializers.CharField(source="product.unit", read_only=True, allow_null=True)
+
     class Meta:
         model = InvoiceItem
-        fields = ["id", "product", "product_name", "quantity", "unit_price", "line_total"]
+        fields = ["id", "product", "product_name", "quantity", "unit_price", "line_total", "unit"]
         read_only_fields = ["id", "product_name", "unit_price", "line_total"]
 
 

@@ -150,3 +150,151 @@ class MyShopTests(TestCase):
         resp = c.get("/api/shops/my_shop/")
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND, resp.content)
 
+
+from datetime import timedelta
+from django.utils import timezone
+from .models import Offer, Announcement
+from accounts.models import Notification
+from billing.models import Invoice
+
+
+class OwnerDashboardTests(TestCase):
+    def setUp(self):
+        self.owner = make_owner("dash_owner@x.com", "dash_owner")
+        self.shop = Shop.objects.create(owner=self.owner, name="Dashboard Shop", status="PUBLISHED")
+        self.product = Product.objects.create(
+            shop=self.shop, name="Item 1", mrp="100.00", selling_price="90.00", cost_price="70.00",
+            stock_quantity="3.000", status="PUBLISHED"
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.owner)
+
+    def test_dashboard_returns_real_aggregates(self):
+        # Create an invoice
+        Invoice.objects.create(shop=self.shop, idempotency_key="inv-dash-1", total_amount="180.00")
+        resp = self.client.get("/api/shops/dashboard/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+        data = resp.data
+        self.assertEqual(data["shop_name"], "Dashboard Shop")
+        self.assertEqual(data["total_products"], 1)
+        self.assertEqual(data["low_stock_products"], 1)
+        self.assertEqual(data["total_invoices"], 1)
+        self.assertEqual(data["total_sales"], 180.0)
+
+    def test_unauthenticated_rejected(self):
+        c = APIClient()
+        resp = c.get("/api/shops/dashboard/")
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class OfferTests(TestCase):
+    def setUp(self):
+        self.owner = make_owner("offer_o@x.com", "offer_o")
+        self.shop = Shop.objects.create(owner=self.owner, name="Offer Shop", status="PUBLISHED")
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.owner)
+
+    def test_owner_can_create_offer(self):
+        now = timezone.now()
+        payload = {
+            "title": "Weekend 10% Off",
+            "discount_type": "PERCENTAGE",
+            "discount_value": "10.00",
+            "scope": "STORE_WIDE",
+            "start_date": now.isoformat(),
+            "end_date": (now + timedelta(days=2)).isoformat(),
+            "is_active": True,
+        }
+        resp = self.client.post("/api/offers/", payload, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.data["title"], "Weekend 10% Off")
+        self.assertEqual(resp.data["shop"], self.shop.id)
+
+    def test_public_can_view_active_offers_only(self):
+        now = timezone.now()
+        # Active offer
+        Offer.objects.create(
+            shop=self.shop, title="Active Offer", discount_type="PERCENTAGE",
+            discount_value="15.00", start_date=now - timedelta(hours=1),
+            end_date=now + timedelta(hours=24), is_active=True
+        )
+        # Expired offer
+        Offer.objects.create(
+            shop=self.shop, title="Expired Offer", discount_type="PERCENTAGE",
+            discount_value="15.00", start_date=now - timedelta(days=5),
+            end_date=now - timedelta(days=2), is_active=True
+        )
+        pub_client = APIClient()
+        resp = pub_client.get(f"/api/offers/?shop={self.shop.id}")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+        titles = [o["title"] for o in resp.data["results"]]
+        self.assertIn("Active Offer", titles)
+        self.assertNotIn("Expired Offer", titles)
+
+    def test_invalid_discount_value_rejected(self):
+        now = timezone.now()
+        payload = {
+            "title": "Invalid 150%",
+            "discount_type": "PERCENTAGE",
+            "discount_value": "150.00",
+            "scope": "STORE_WIDE",
+            "start_date": now.isoformat(),
+            "end_date": (now + timedelta(days=2)).isoformat(),
+        }
+        resp = self.client.post("/api/offers/", payload, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+
+
+class AnnouncementTests(TestCase):
+    def setUp(self):
+        self.owner = make_owner("ann_o@x.com", "ann_o")
+        self.shop = Shop.objects.create(owner=self.owner, name="Announce Shop", status="PUBLISHED")
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.owner)
+
+    def test_owner_can_create_and_publish_announcement(self):
+        payload = {
+            "title": "New Store Opening",
+            "content": "We have opened a new counter for organic grains!",
+            "status": "PUBLISHED",
+        }
+        resp = self.client.post("/api/announcements/", payload, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.data["title"], "New Store Opening")
+
+    def test_customer_sees_published_announcements(self):
+        Announcement.objects.create(
+            shop=self.shop, title="Pub Update", content="Hello customers",
+            status="PUBLISHED", created_by=self.owner
+        )
+        Announcement.objects.create(
+            shop=self.shop, title="Draft Update", content="Internal note",
+            status="DRAFT", created_by=self.owner
+        )
+        pub_client = APIClient()
+        resp = pub_client.get(f"/api/announcements/?shop={self.shop.id}")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+        titles = [a["title"] for a in resp.data["results"]]
+        self.assertIn("Pub Update", titles)
+        self.assertNotIn("Draft Update", titles)
+
+
+class NotificationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="notif_u@x.com", username="notif_u", password="pass12345", role="CUSTOMER")
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def test_user_can_read_and_update_notifications(self):
+        n1 = Notification.objects.create(recipient=self.user, title="Sale Alert", message="10% off today!")
+        resp = self.client.get("/api/notifications/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+        self.assertEqual(len(resp.data["results"]), 1)
+
+        # Mark read
+        resp = self.client.patch(f"/api/notifications/{n1.id}/", {"is_read": True}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+        n1.refresh_from_db()
+        self.assertTrue(n1.is_read)
+
+

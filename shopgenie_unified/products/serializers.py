@@ -9,19 +9,19 @@ class ProductPublicSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ["id", "shop", "store_id", "store_name", "name", "category", "brand", "size", "description", "mrp", "selling_price", "price", "stock_quantity", "unit", "image_url"]
+        fields = ["id", "shop", "store_id", "store_name", "name", "category", "brand", "size", "description", "mrp", "selling_price", "price", "stock_quantity", "unit", "barcode", "featured", "image_url"]
 
 
 class ProductOwnerSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
-        fields = ["id", "shop", "name", "category", "description", "mrp", "selling_price", "cost_price", "stock_quantity", "unit", "image_url", "status", "brand", "size"]
+        fields = ["id", "shop", "name", "category", "description", "mrp", "selling_price", "cost_price", "stock_quantity", "unit", "image_url", "status", "brand", "size", "barcode", "featured"]
 
 
 class ProductWriteSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
-        fields = ["shop", "name", "category", "brand", "size", "description", "mrp", "selling_price", "cost_price", "stock_quantity", "unit", "image_url", "status"]
+        fields = ["shop", "name", "category", "brand", "size", "barcode", "featured", "description", "mrp", "selling_price", "cost_price", "stock_quantity", "unit", "image_url", "status"]
 
     def validate(self, attrs):
         if attrs.get("mrp", 0) < attrs.get("selling_price", 0):

@@ -38,7 +38,11 @@ python manage.py test -v 2
 python manage.py test --keepdb -v 2
 
 # Run local development server
-python manage.py runserver 0.0.0.0:8000
+.\run_lan.ps1
+
+# If the configured PostgreSQL service is temporarily unreachable, use a
+# separate local SQLite database for development
+.\run_lan.ps1 -UseSqlite
 ```
 
 ## 4. Database Safety Rules

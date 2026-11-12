@@ -6,6 +6,10 @@ from .views import (
     RegisterOwnerView,
     RefreshTokenView,
     WorkerLoginView,
+    VerifyEmailView,
+    ResendVerificationView,
+    PasswordResetRequestView,
+    PasswordResetConfirmView,
 )
 
 urlpatterns = [
@@ -15,4 +19,8 @@ urlpatterns = [
     path("register/customer/", RegisterCustomerView.as_view(), name="register-customer"),
     path("register/owner/", RegisterOwnerView.as_view(), name="register-owner"),
     path("refresh/", RefreshTokenView.as_view(), name="refresh-token"),
+    path("email-verification/confirm/", VerifyEmailView.as_view(), name="email-verification-confirm"),
+    path("email-verification/resend/", ResendVerificationView.as_view(), name="email-verification-resend"),
+    path("password-reset/request/", PasswordResetRequestView.as_view(), name="password-reset-request"),
+    path("password-reset/confirm/", PasswordResetConfirmView.as_view(), name="password-reset-confirm"),
 ]

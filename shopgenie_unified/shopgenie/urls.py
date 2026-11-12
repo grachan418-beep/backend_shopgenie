@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.urls import path, include
 from django.http import JsonResponse
+from accounts.views import SupabaseProfileView
 
 
 def api_root(request):
@@ -17,6 +18,7 @@ def api_root(request):
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", api_root, name="api-root"),
+    path("api/profile/", SupabaseProfileView.as_view(), name="supabase-profile"),
     path("api/auth/", include("accounts.urls")),
     path("api/products/", include("products.urls")),
     path("api/inventory/", include("inventory.urls")),
@@ -28,4 +30,5 @@ urlpatterns = [
     path("api/announcements/", include("shops.announcement_urls")),
     path("api/notifications/", include("accounts.notification_urls")),
     path("api/compat/", include("customer_legacy_compat")),
+    path("api/", include("admin_panel.urls")),
 ]

@@ -117,6 +117,45 @@ class MyShopTests(TestCase):
         self.shop.refresh_from_db()
         self.assertEqual(self.shop.name, "Renamed Shop")
 
+    def test_owner_sets_map_location_and_visibility(self):
+        response = self._auth_owner().patch(
+            "/api/shops/my_shop/",
+            {
+                "latitude": "12.9716000",
+                "longitude": "77.5946000",
+                "show_location": True,
+            },
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_200_OK, response.content
+        )
+        self.assertEqual(str(response.data["latitude"]), "12.9716000")
+        self.assertEqual(str(response.data["longitude"]), "77.5946000")
+        self.assertTrue(response.data["show_location"])
+
+    def test_owner_cannot_enable_map_location_without_coordinates(self):
+        response = self._auth_owner().patch(
+            "/api/shops/my_shop/",
+            {"show_location": True},
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_400_BAD_REQUEST, response.content
+        )
+
+    def test_public_shop_returns_coordinates_only_when_enabled(self):
+        self.shop.latitude = "12.9716000"
+        self.shop.longitude = "77.5946000"
+        self.shop.show_location = True
+        self.shop.save(update_fields=["latitude", "longitude", "show_location"])
+
+        response = APIClient().get(f"/api/shops/{self.shop.id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertEqual(str(response.data["latitude"]), "12.9716000")
+        self.assertEqual(str(response.data["longitude"]), "77.5946000")
+        self.assertTrue(response.data["show_location"])
+
     def test_unauthenticated_rejected(self):
         c = APIClient()
         resp = c.get("/api/shops/my_shop/")
@@ -190,7 +229,14 @@ class OwnerDashboardTests(TestCase):
 class OfferTests(TestCase):
     def setUp(self):
         self.owner = make_owner("offer_o@x.com", "offer_o")
-        self.shop = Shop.objects.create(owner=self.owner, name="Offer Shop", status="PUBLISHED")
+        self.shop = Shop.objects.create(
+            owner=self.owner,
+            name="Offer Shop",
+            status="PUBLISHED",
+            latitude="12.9716000",
+            longitude="77.5946000",
+            show_location=True,
+        )
         self.client = APIClient()
         self.client.force_authenticate(user=self.owner)
 
@@ -244,11 +290,56 @@ class OfferTests(TestCase):
         resp = self.client.post("/api/offers/", payload, format="json")
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
 
+    def test_owner_cannot_create_offer_without_visible_location(self):
+        self.shop.show_location = False
+        self.shop.save(update_fields=["show_location"])
+        now = timezone.now()
+        response = self.client.post(
+            "/api/offers/",
+            {
+                "title": "Location Required Offer",
+                "discount_type": "PERCENTAGE",
+                "discount_value": "10.00",
+                "scope": "STORE_WIDE",
+                "start_date": now.isoformat(),
+                "end_date": (now + timedelta(days=2)).isoformat(),
+                "is_active": True,
+            },
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_400_BAD_REQUEST, response.content
+        )
+
+    def test_public_offer_is_hidden_when_shop_location_is_disabled(self):
+        self.shop.show_location = False
+        self.shop.save(update_fields=["show_location"])
+        now = timezone.now()
+        Offer.objects.create(
+            shop=self.shop,
+            title="Hidden Offer",
+            discount_type="PERCENTAGE",
+            discount_value="15.00",
+            start_date=now - timedelta(hours=1),
+            end_date=now + timedelta(hours=24),
+            is_active=True,
+        )
+        response = APIClient().get(f"/api/offers/?shop={self.shop.id}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertEqual(response.data["results"], [])
+
 
 class AnnouncementTests(TestCase):
     def setUp(self):
         self.owner = make_owner("ann_o@x.com", "ann_o")
-        self.shop = Shop.objects.create(owner=self.owner, name="Announce Shop", status="PUBLISHED")
+        self.shop = Shop.objects.create(
+            owner=self.owner,
+            name="Announce Shop",
+            status="PUBLISHED",
+            latitude="12.9716000",
+            longitude="77.5946000",
+            show_location=True,
+        )
         self.client = APIClient()
         self.client.force_authenticate(user=self.owner)
 
@@ -278,6 +369,30 @@ class AnnouncementTests(TestCase):
         self.assertIn("Pub Update", titles)
         self.assertNotIn("Draft Update", titles)
 
+    def test_owner_cannot_publish_feed_without_visible_location(self):
+        self.shop.show_location = False
+        self.shop.save(update_fields=["show_location"])
+        response = self.client.post(
+            "/api/announcements/",
+            {
+                "title": "Location Required",
+                "content": "This post needs a public shop location.",
+                "status": "PUBLISHED",
+            },
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_400_BAD_REQUEST, response.content
+        )
+
+    def test_public_shop_coordinates_are_hidden_when_location_is_disabled(self):
+        self.shop.show_location = False
+        self.shop.save(update_fields=["show_location"])
+        response = APIClient().get(f"/api/shops/{self.shop.id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertIsNone(response.data["latitude"])
+        self.assertIsNone(response.data["longitude"])
+
 
 class NotificationTests(TestCase):
     def setUp(self):
@@ -296,5 +411,3 @@ class NotificationTests(TestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
         n1.refresh_from_db()
         self.assertTrue(n1.is_read)
-
-

@@ -1,7 +1,9 @@
 from decimal import Decimal
-from django.test import TestCase
+from django.core import mail
+from django.core.cache import cache
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import check_password
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework import status
 from accounts.models import Shop, CustomUser
@@ -9,8 +11,93 @@ from accounts.models import Shop, CustomUser
 User = get_user_model()
 
 
-class LoginTests(TestCase):
+class SuperuserCreationTests(TestCase):
+    test_password = "secure-test-password-123"
+
+    def test_create_superuser_defaults_missing_phone_number(self):
+        user = User.objects.create_superuser(
+            email="admin@example.com",
+            username="admin",
+            password="secure-test-password-123",
+        )
+
+        self.assertEqual(user.phone_number, "")
+        self.assertTrue(user.is_staff)
+        self.assertTrue(user.is_superuser)
+
+    def test_superuser_can_sign_in_to_owner_app(self):
+        client = APIClient()
+        user = User.objects.create_superuser(
+            email="admin@example.com",
+            username="admin",
+            password=self.test_password,
+        )
+        user.email_verification_required = True
+        user.save(update_fields=["email_verification_required"])
+
+        response = client.post(
+            "/api/auth/login/",
+            {
+                "username": user.email,
+                "password": self.test_password,
+                "role": "SHOP_OWNER",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.data["user"]["role"], "SHOP_OWNER")
+
+        profile_response = client.get(
+            "/api/auth/me/",
+            HTTP_AUTHORIZATION=f"Bearer {response.data['access']}",
+        )
+        self.assertEqual(profile_response.status_code, 200, profile_response.content)
+
+
+class RegistrationAPIClient(APIClient):
+    registration_paths = {
+        "/api/auth/register/customer/",
+        "/api/auth/register/owner/",
+    }
+
+    def post(self, path, data=None, *args, **kwargs):
+        if path in self.registration_paths:
+            data = dict(data or {})
+            if "password" in data:
+                data.setdefault("password_confirm", data["password"])
+        return super().post(path, data, *args, **kwargs)
+
+
+class AuthTestCase(TestCase):
     def setUp(self):
+        self.test_settings = override_settings(
+            EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+            DEFAULT_FROM_EMAIL="security-test@example.net",
+            CACHES={
+                "default": {
+                    "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+                    "LOCATION": "account-tests",
+                }
+            },
+        )
+        self.test_settings.enable()
+        self.addCleanup(self.test_settings.disable)
+        cache.clear()
+        mail.outbox.clear()
+        self.client = RegistrationAPIClient()
+
+    def verify_latest_registration(self, email):
+        code = mail.outbox[-1].body.split("code is ", 1)[1].split(".", 1)[0]
+        return self.client.post(
+            "/api/auth/email-verification/confirm/",
+            {"email": email, "code": code},
+            format="json",
+        )
+
+
+class LoginTests(AuthTestCase):
+    def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com",
             username="owner",
@@ -23,7 +110,6 @@ class LoginTests(TestCase):
             password="pass12345",
             role="CUSTOMER",
         )
-        self.client = APIClient()
 
     def test_successful_login_by_username(self):
         resp = self.client.post(
@@ -54,7 +140,7 @@ class LoginTests(TestCase):
             {"username": "owner", "password": "wrongpassword"},
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
     def test_unknown_account(self):
         resp = self.client.post(
@@ -62,11 +148,11 @@ class LoginTests(TestCase):
             {"username": "nonexistent", "password": "pass12345"},
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
     def test_missing_credentials(self):
         resp = self.client.post("/api/auth/login/", {}, format="json")
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
     def test_no_password_hash_in_response(self):
         resp = self.client.post(
@@ -87,12 +173,12 @@ class LoginTests(TestCase):
             {"username": "owner", "password": "pass12345"},
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
 
-class CustomerRegistrationTests(TestCase):
+class CustomerRegistrationTests(AuthTestCase):
     def setUp(self):
-        self.client = APIClient()
+        super().setUp()
 
     def test_successful_customer_registration(self):
         resp = self.client.post(
@@ -104,20 +190,18 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
-        self.assertIn("access", resp.data)
-        self.assertIn("refresh", resp.data)
-        self.assertIn("user", resp.data)
-        self.assertEqual(resp.data["user"]["role"], "CUSTOMER")
-        self.assertEqual(resp.data["user"]["username"], "newcustomer")
-        self.assertEqual(resp.data["user"]["email"], "newcustomer@test.com")
-        self.assertNotIn("password", resp.data)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("access", resp.data)
+        self.assertNotIn("refresh", resp.data)
+        self.assertNotIn("password", str(resp.data).lower())
 
         # Verify user exists in database
         user = User.objects.get(username="newcustomer")
         self.assertEqual(user.email, "newcustomer@test.com")
         self.assertEqual(user.role, CustomUser.Role.CUSTOMER)
         self.assertTrue(check_password("SecurePass123", user.password))
+        self.assertTrue(user.email_verification_required)
+        self.assertFalse(user.is_email_verified)
 
     def test_duplicate_email_rejected(self):
         # Create existing user
@@ -137,8 +221,8 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
-        self.assertIn("email", str(resp.data))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("email", str(resp.data).lower())
 
     def test_duplicate_username_rejected(self):
         # Create existing user
@@ -158,8 +242,8 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
-        self.assertIn("username", str(resp.data))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("username", str(resp.data).lower())
 
     def test_missing_required_fields(self):
         resp = self.client.post(
@@ -198,8 +282,7 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
-        self.assertEqual(resp.data["user"]["role"], "CUSTOMER")
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         # Verify in database
         user = User.objects.get(username="newcustomer")
@@ -217,14 +300,13 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newcustomer")
         self.assertFalse(user.is_staff)
         self.assertFalse(user.is_superuser)
 
     def test_login_works_after_registration(self):
-        # Register first
         self.client.post(
             "/api/auth/register/customer/",
             {
@@ -234,8 +316,9 @@ class CustomerRegistrationTests(TestCase):
             },
             format="json",
         )
+        verification = self.verify_latest_registration("newcustomer@test.com")
+        self.assertEqual(verification.status_code, status.HTTP_200_OK, verification.content)
 
-        # Then login
         resp = self.client.post(
             "/api/auth/login/",
             {"username": "newcustomer", "password": "SecurePass123"},
@@ -247,9 +330,9 @@ class CustomerRegistrationTests(TestCase):
         self.assertEqual(resp.data["user"]["role"], "CUSTOMER")
 
 
-class OwnerRegistrationTests(TestCase):
+class OwnerRegistrationTests(AuthTestCase):
     def setUp(self):
-        self.client = APIClient()
+        super().setUp()
 
     def test_successful_owner_registration(self):
         resp = self.client.post(
@@ -262,23 +345,18 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
-        self.assertIn("access", resp.data)
-        self.assertIn("refresh", resp.data)
-        self.assertIn("user", resp.data)
-        self.assertIn("shop", resp.data)
-        self.assertEqual(resp.data["user"]["role"], "SHOP_OWNER")
-        self.assertEqual(resp.data["user"]["username"], "newowner")
-        self.assertEqual(resp.data["user"]["email"], "newowner@test.com")
-        self.assertEqual(resp.data["shop"]["name"], "My New Shop")
-        self.assertEqual(resp.data["shop"]["status"], "DRAFT")
-        self.assertNotIn("password", resp.data)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("access", resp.data)
+        self.assertNotIn("refresh", resp.data)
+        self.assertNotIn("password", str(resp.data).lower())
 
         # Verify user exists in database
         user = User.objects.get(username="newowner")
         self.assertEqual(user.email, "newowner@test.com")
         self.assertEqual(user.role, CustomUser.Role.SHOP_OWNER)
         self.assertTrue(check_password("SecurePass123", user.password))
+        self.assertTrue(user.email_verification_required)
+        self.assertFalse(user.is_email_verified)
 
         # Verify shop exists and is linked
         shop = Shop.objects.get(name="My New Shop")
@@ -303,8 +381,8 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
-        self.assertIn("email", str(resp.data))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("email", str(resp.data).lower())
 
     def test_duplicate_username_rejected(self):
         User.objects.create_user(
@@ -324,8 +402,8 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
-        self.assertIn("username", str(resp.data))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("username", str(resp.data).lower())
 
     def test_missing_required_fields(self):
         resp = self.client.post(
@@ -365,8 +443,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
-        self.assertEqual(resp.data["user"]["role"], "SHOP_OWNER")
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newowner")
         self.assertEqual(user.role, CustomUser.Role.SHOP_OWNER)
@@ -384,7 +461,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newowner")
         self.assertFalse(user.is_staff)
@@ -410,7 +487,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newowner")
         shop = Shop.objects.get(name="My Shop")
@@ -429,7 +506,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         shop = Shop.objects.get(name="My Shop")
         self.assertEqual(shop.status, Shop.Status.DRAFT)
@@ -445,7 +522,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newowner")
         shops = Shop.objects.filter(owner=user)
@@ -462,7 +539,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         shop = Shop.objects.get(name="My Shop")
         self.assertEqual(shop.status, Shop.Status.DRAFT)
@@ -478,10 +555,8 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
-        self.assertNotIn("password", resp.data)
-        self.assertNotIn("password", resp.data.get("user", {}))
-        self.assertNotIn("password", resp.data.get("shop", {}))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
+        self.assertNotIn("password", str(resp.data).lower())
 
     def test_stored_password_is_hashed_and_can_be_verified(self):
         resp = self.client.post(
@@ -494,7 +569,7 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         user = User.objects.get(username="newowner")
         self.assertTrue(check_password("SecurePass123", user.password))
@@ -511,7 +586,7 @@ class OwnerRegistrationTests(TestCase):
         pass
 
     def test_login_works_after_owner_registration(self):
-        self.client.post(
+        registration = self.client.post(
             "/api/auth/register/owner/",
             {
                 "username": "newowner",
@@ -521,6 +596,9 @@ class OwnerRegistrationTests(TestCase):
             },
             format="json",
         )
+        self.assertEqual(registration.status_code, status.HTTP_202_ACCEPTED)
+        verification = self.verify_latest_registration("newowner@test.com")
+        self.assertEqual(verification.status_code, status.HTTP_200_OK, verification.content)
 
         resp = self.client.post(
             "/api/auth/login/",
@@ -533,9 +611,9 @@ class OwnerRegistrationTests(TestCase):
         self.assertEqual(resp.data["user"]["role"], "SHOP_OWNER")
 
 
-class RefreshTokenTests(TestCase):
+class RefreshTokenTests(AuthTestCase):
     def setUp(self):
-        self.client = APIClient()
+        super().setUp()
         self.user = User.objects.create_user(
             email="test@test.com",
             username="testuser",
@@ -598,14 +676,14 @@ class RefreshTokenTests(TestCase):
         self.assertIn("access", resp2.data)
 
 
-class PasswordValidatorTests(TestCase):
+class PasswordValidatorTests(AuthTestCase):
     """Test that Django's configured password validators are applied."""
 
     def setUp(self):
-        self.client = APIClient()
+        super().setUp()
 
     def test_password_too_short_rejected(self):
-        # Minimum length is 8 (from serializer)
+        # New account passwords require at least 10 characters.
         resp = self.client.post(
             "/api/auth/register/customer/",
             {
@@ -617,17 +695,17 @@ class PasswordValidatorTests(TestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
 
-    def test_password_min_length_8_accepted(self):
+    def test_password_minimum_length_10_accepted(self):
         resp = self.client.post(
             "/api/auth/register/customer/",
             {
                 "username": "newuser",
                 "email": "new@test.com",
-                "password": "12345678",  # 8 chars
+                "password": "R4nd0m!Pass",
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
     def test_common_password_rejected(self):
         # Django's CommonPasswordValidator should reject this
@@ -640,19 +718,18 @@ class PasswordValidatorTests(TestCase):
             },
             format="json",
         )
-        # Note: This may pass or fail depending on Django's validator behavior
-        # The important thing is the endpoint handles validator errors gracefully
-        self.assertIn(resp.status_code, [status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST])
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
 
 
 # ============================================================
 # REGRESSION TESTS - Verify existing functionality unchanged
 # ============================================================
 
-class RegressionLoginTests(TestCase):
+class RegressionLoginTests(AuthTestCase):
     """Ensure existing login behavior is unchanged."""
 
     def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com",
             username="owner",
@@ -665,7 +742,6 @@ class RegressionLoginTests(TestCase):
             password="pass12345",
             role="CUSTOMER",
         )
-        self.client = APIClient()
 
     def test_existing_login_by_username_still_works(self):
         resp = self.client.post(
@@ -693,7 +769,7 @@ class RegressionLoginTests(TestCase):
             {"username": "owner", "password": "wrong"},
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
     def test_existing_unknown_account_rejected(self):
         resp = self.client.post(
@@ -701,13 +777,14 @@ class RegressionLoginTests(TestCase):
             {"username": "nonexistent", "password": "pass12345"},
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED, resp.content)
 
 
-class RegressionShopTests(TestCase):
+class RegressionShopTests(AuthTestCase):
     """Ensure shop API behavior is unchanged."""
 
     def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com",
             username="owner",
@@ -726,7 +803,6 @@ class RegressionShopTests(TestCase):
         self.draft_shop = Shop.objects.create(
             owner=self.draft_owner, name="Draft Shop", status="DRAFT"
         )
-        self.client = APIClient()
 
     def test_public_shop_list_restricted_to_published(self):
         resp = self.client.get("/api/shops/")
@@ -752,10 +828,11 @@ class RegressionShopTests(TestCase):
         self.assertEqual(resp.data["name"], "Published Shop")
 
 
-class RegressionProductTests(TestCase):
+class RegressionProductTests(AuthTestCase):
     """Ensure product API behavior is unchanged."""
 
     def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com",
             username="owner",
@@ -773,7 +850,6 @@ class RegressionProductTests(TestCase):
             shop=self.shop, name="Draft Item", mrp=Decimal("10"), selling_price=Decimal("8"),
             cost_price=Decimal("5"), stock_quantity=Decimal("5"), status="DRAFT"
         )
-        self.client = APIClient()
 
     def test_public_product_list_excludes_unpublished(self):
         resp = self.client.get("/api/products/")
@@ -794,10 +870,11 @@ class RegressionProductTests(TestCase):
         self.assertIn(resp.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
 
 
-class RegressionWorkerTests(TestCase):
+class RegressionWorkerTests(AuthTestCase):
     """Ensure worker API behavior is unchanged."""
 
     def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com", username="owner", password="pass12345", role="SHOP_OWNER"
         )
@@ -809,7 +886,6 @@ class RegressionWorkerTests(TestCase):
         self.customer = User.objects.create_user(
             email="cust@test.com", username="cust", password="pass12345", role="CUSTOMER"
         )
-        self.client = APIClient()
 
     def test_customer_cannot_manage_workers(self):
         self.client.force_authenticate(user=self.customer)
@@ -828,10 +904,11 @@ class RegressionWorkerTests(TestCase):
         self.assertEqual(len(resp.data), 1)
 
 
-class RegressionBillingTests(TestCase):
+class RegressionBillingTests(AuthTestCase):
     """Ensure billing/invoice behavior is unchanged."""
 
     def setUp(self):
+        super().setUp()
         self.owner = User.objects.create_user(
             email="owner@test.com", username="owner", password="pass12345", role="SHOP_OWNER"
         )
@@ -841,7 +918,6 @@ class RegressionBillingTests(TestCase):
             shop=self.shop, name="Apple", mrp=Decimal("10"), selling_price=Decimal("8"),
             cost_price=Decimal("5"), stock_quantity=Decimal("10"), status="PUBLISHED"
         )
-        self.client = APIClient()
 
     def test_invoice_creation_requires_auth(self):
         resp = self.client.post("/api/billing/invoices/", {
@@ -856,25 +932,25 @@ class RegressionBillingTests(TestCase):
 # SECURITY TESTS
 # ============================================================
 
-class SecurityTests(TestCase):
+class SecurityTests(AuthTestCase):
     """Security-focused tests for registration endpoints."""
 
     def setUp(self):
-        self.client = APIClient()
+        super().setUp()
 
     def test_no_password_in_registration_response(self):
         """Ensure passwords never appear in any registration response."""
         endpoints = [
             ("/api/auth/register/customer/", {
-                "username": "u1", "email": "u1@test.com", "password": "SecurePass123"
+                "username": "user1", "email": "u1@test.com", "password": "SecurePass123"
             }),
             ("/api/auth/register/owner/", {
-                "username": "o1", "email": "o1@test.com", "password": "SecurePass123", "shop_name": "Shop"
+                "username": "owner1", "email": "o1@test.com", "password": "SecurePass123", "shop_name": "Shop"
             }),
         ]
         for url, data in endpoints:
             resp = self.client.post(url, data, format="json")
-            self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
             response_str = str(resp.data)
             self.assertNotIn("SecurePass123", response_str)
             self.assertNotIn("password", response_str.lower())
@@ -885,9 +961,9 @@ class SecurityTests(TestCase):
         User.objects.create_user(email="e@test.com", username="e", password="p", role="CUSTOMER")
 
         resp = self.client.post("/api/auth/register/customer/", {
-            "username": "e", "email": "new@test.com", "password": "SecurePass123"
+            "username": "newuser", "email": "e@test.com", "password": "SecurePass123"
         }, format="json")
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
         # Error should not contain password hash
         response_str = str(resp.data)
         self.assertNotIn("password", response_str.lower())
@@ -900,7 +976,7 @@ class SecurityTests(TestCase):
             "password": "SecurePass123",
         }, format="json")
         # Should either succeed (creating user with that username) or fail gracefully
-        self.assertIn(resp.status_code, [status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST])
+        self.assertIn(resp.status_code, [status.HTTP_202_ACCEPTED, status.HTTP_400_BAD_REQUEST])
 
     def test_xss_safe_in_usernames(self):
         """Test that usernames with script tags are handled safely."""
@@ -910,4 +986,4 @@ class SecurityTests(TestCase):
             "password": "SecurePass123",
         }, format="json")
         # Should either succeed or fail gracefully without executing
-        self.assertIn(resp.status_code, [status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST])
+        self.assertIn(resp.status_code, [status.HTTP_202_ACCEPTED, status.HTTP_400_BAD_REQUEST])

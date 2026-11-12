@@ -20,6 +20,14 @@ class Shop(models.Model):
     category = models.CharField(max_length=100, default="General", db_index=True)
     description = models.TextField(blank=True, default="")
     address = models.TextField(blank=True, default="")
+    pincode = models.CharField(max_length=6, blank=True, default="")
+    latitude = models.DecimalField(
+        max_digits=10, decimal_places=7, null=True, blank=True
+    )
+    longitude = models.DecimalField(
+        max_digits=10, decimal_places=7, null=True, blank=True
+    )
+    show_location = models.BooleanField(default=False)
     phone = models.CharField(max_length=30, blank=True, default="")
     business_hours = models.CharField(max_length=100, blank=True, default="")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
@@ -39,14 +47,20 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
         CUSTOMER = "CUSTOMER", "Customer"
         SHOP_OWNER = "SHOP_OWNER", "Shop Owner"
         SHOP_WORKER = "SHOP_WORKER", "Shop Worker"
+        DEVELOPER = "DEVELOPER", "Developer"
 
     email = models.EmailField(unique=True, db_index=True)
     username = models.CharField(max_length=150, unique=True, db_index=True)
+    supabase_user_id = models.UUIDField(null=True, blank=True, unique=True)
+    phone_number = models.CharField(max_length=30, blank=True, default="")
     first_name = models.CharField(max_length=150, blank=True, default="")
     last_name = models.CharField(max_length=150, blank=True, default="")
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.CUSTOMER, db_index=True)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
+    is_email_verified = models.BooleanField(default=False)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    email_verification_required = models.BooleanField(default=False)
     date_joined = models.DateTimeField(default=timezone.now)
     assigned_shop = models.ForeignKey(Shop, on_delete=models.SET_NULL, null=True, blank=True, related_name="workers")
     is_worker_active = models.BooleanField(default=True)
@@ -70,6 +84,14 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     class Meta:
         db_table = "shopgenie_users"
         constraints = [
+            models.UniqueConstraint(
+                Lower("email"),
+                name="unique_customuser_email_ci",
+            ),
+            models.UniqueConstraint(
+                Lower("username"),
+                name="unique_customuser_username_ci",
+            ),
             models.UniqueConstraint(
                 Lower("worker_name"),
                 "assigned_shop",
@@ -98,6 +120,25 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
         return f"{self.email} [{self.role}]"
 
 
+class Profile(models.Model):
+    supabase_user_id = models.UUIDField(primary_key=True, editable=False)
+    user = models.OneToOneField(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="supabase_profile",
+    )
+    full_name = models.CharField(max_length=150, blank=True, default="")
+    phone_number = models.CharField(max_length=30, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_profiles"
+
+    def __str__(self):
+        return f"Profile for Supabase user {self.supabase_user_id}"
+
+
 class Notification(models.Model):
     recipient = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name="notifications")
     title = models.CharField(max_length=200)
@@ -112,3 +153,35 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"Notification for {self.recipient.username}: {self.title}"
+
+
+class AuthCodeChallenge(models.Model):
+    class Purpose(models.TextChoices):
+        EMAIL_VERIFICATION = "EMAIL_VERIFICATION", "Email verification"
+        PASSWORD_RESET = "PASSWORD_RESET", "Password reset"
+
+    user = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="auth_code_challenges",
+    )
+    purpose = models.CharField(
+        max_length=24,
+        choices=Purpose.choices,
+        default=Purpose.EMAIL_VERIFICATION,
+    )
+    code_hash = models.CharField(max_length=256)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    used_at = models.DateTimeField(null=True, blank=True)
+    invalidated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "shopgenie_auth_code_challenges"
+        indexes = [
+            models.Index(
+                fields=["user", "purpose", "-created_at"],
+                name="auth_code_user_purpose_idx",
+            ),
+        ]

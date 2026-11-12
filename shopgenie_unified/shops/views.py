@@ -2,6 +2,7 @@ from django.utils import timezone
 from django.db.models import Sum, Count, F, DecimalField, ExpressionWrapper
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import viewsets, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.filters import SearchFilter, OrderingFilter
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -178,7 +179,13 @@ class OfferViewSet(viewsets.ModelViewSet):
             return Offer.objects.none()
 
         # Customer or public request
-        qs = Offer.objects.filter(is_active=True)
+        qs = Offer.objects.filter(
+            is_active=True,
+            shop__status=Shop.Status.PUBLISHED,
+            shop__show_location=True,
+            shop__latitude__isnull=False,
+            shop__longitude__isnull=False,
+        )
         shop_id = self.request.query_params.get("shop")
         if shop_id:
             qs = qs.filter(shop_id=shop_id)
@@ -189,7 +196,15 @@ class OfferViewSet(viewsets.ModelViewSet):
         shop = getattr(self.request.user, "owned_shop", None)
         if not shop:
             raise permissions.exceptions.PermissionDenied("User must have an owned shop to create offers.")
+        _require_public_shop_location(shop)
         serializer.save(shop=shop)
+
+    def perform_update(self, serializer):
+        offer = serializer.instance
+        is_active = serializer.validated_data.get("is_active", offer.is_active)
+        if is_active and not offer.is_active:
+            _require_public_shop_location(offer.shop)
+        serializer.save()
 
 
 class AnnouncementViewSet(viewsets.ModelViewSet):
@@ -213,7 +228,13 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
             return Announcement.objects.none()
 
         # Public / Customer
-        qs = Announcement.objects.filter(status=Announcement.Status.PUBLISHED)
+        qs = Announcement.objects.filter(
+            status=Announcement.Status.PUBLISHED,
+            shop__status=Shop.Status.PUBLISHED,
+            shop__show_location=True,
+            shop__latitude__isnull=False,
+            shop__longitude__isnull=False,
+        )
         shop_id = self.request.query_params.get("shop")
         if shop_id:
             qs = qs.filter(shop_id=shop_id)
@@ -223,4 +244,26 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
         shop = getattr(self.request.user, "owned_shop", None)
         if not shop:
             raise permissions.exceptions.PermissionDenied("User must have an owned shop to create announcements.")
+        _require_public_shop_location(shop)
         serializer.save(shop=shop, created_by=self.request.user)
+
+    def perform_update(self, serializer):
+        announcement = serializer.instance
+        post_status = serializer.validated_data.get("status", announcement.status)
+        if (
+            post_status == Announcement.Status.PUBLISHED
+            and announcement.status != Announcement.Status.PUBLISHED
+        ):
+            _require_public_shop_location(announcement.shop)
+        serializer.save()
+
+
+def _require_public_shop_location(shop):
+    if (
+        not shop.show_location
+        or shop.latitude is None
+        or shop.longitude is None
+    ):
+        raise ValidationError(
+            "Add your shop coordinates and enable customer map visibility before publishing."
+        )

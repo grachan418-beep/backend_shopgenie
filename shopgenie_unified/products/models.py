@@ -3,6 +3,12 @@ from django.core.validators import MinValueValidator
 from accounts.models import Shop
 
 
+def product_image_upload_to(instance, filename):
+    pid = instance.product_id or "temp"
+    kind = instance.kind or "misc"
+    return f"products/{pid}/{kind}/{filename}"
+
+
 class Product(models.Model):
     class Unit(models.TextChoices):
         PIECE = "PIECE", "Piece"
@@ -14,6 +20,11 @@ class Product(models.Model):
         DRAFT = "DRAFT", "Draft"
         PUBLISHED = "PUBLISHED", "Published"
         ARCHIVED = "ARCHIVED", "Archived"
+
+    class AISyncStatus(models.TextChoices):
+        NOT_SYNCED = "NOT_SYNCED", "Not synced"
+        SYNCED = "SYNCED", "Synced"
+        FAILED = "FAILED", "Failed"
 
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
     name = models.CharField(max_length=200, db_index=True)
@@ -30,6 +41,13 @@ class Product(models.Model):
     featured = models.BooleanField(default=False, db_index=True)
     image_url = models.URLField(blank=True, default="")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    ai_sync_status = models.CharField(
+        max_length=20,
+        choices=AISyncStatus.choices,
+        default=AISyncStatus.NOT_SYNCED,
+        db_index=True,
+    )
+    ai_synced_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -38,3 +56,30 @@ class Product(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.shop_id})"
+
+
+class ProductImage(models.Model):
+    class Kind(models.TextChoices):
+        DISPLAY = "DISPLAY", "Display"
+        AI = "AI", "AI scan"
+
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    kind = models.CharField(
+        max_length=10,
+        choices=Kind.choices,
+        db_index=True,
+    )
+    image = models.ImageField(upload_to=product_image_upload_to)
+    order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_product_images"
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return f"{self.product_id} [{self.kind}] #{self.order}"

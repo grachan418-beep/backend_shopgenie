@@ -155,6 +155,7 @@ class AdminDashboardView(APIView):
             "shops": {
                 "total": shops.count(),
                 "draft": shops.filter(status=Shop.Status.DRAFT).count(),
+                "pending": shops.filter(status=Shop.Status.PENDING).count(),
                 "published": shops.filter(status=Shop.Status.PUBLISHED).count(),
                 "suspended": shops.filter(status=Shop.Status.SUSPENDED).count(),
             },
@@ -240,7 +241,7 @@ class AdminShopDetailView(APIView):
         return Response(AdminShopSerializer(shop).data)
 
 
-def _change_shop_status(request, pk, new_status, action_label):
+def _change_shop_status(request, pk, new_status, action_label, reason=""):
     try:
         shop = Shop.objects.get(pk=pk)
     except Shop.DoesNotExist:
@@ -256,16 +257,45 @@ def _change_shop_status(request, pk, new_status, action_label):
         )
     old_status = shop.status
     shop.status = new_status
-    shop.save(update_fields=["status", "updated_at"])
+    if new_status == Shop.Status.PUBLISHED:
+        shop.rejection_reason = ""
+    elif reason:
+        shop.rejection_reason = reason
+    shop.save(update_fields=["status", "rejection_reason", "updated_at"])
+    details = {"old_status": old_status, "new_status": new_status}
+    if reason:
+        details["reason"] = reason
     log_admin_action(
         actor_email=request.user.email,
         action=action_label,
         target_model="Shop",
         target_id=pk,
-        details={"old_status": old_status, "new_status": new_status},
+        details=details,
         ip_address=get_client_ip(request),
     )
     return Response(AdminShopSerializer(shop).data)
+
+
+class AdminShopApproveView(APIView):
+    permission_classes = [IsDeveloper]
+
+    def post(self, request, pk):
+        return _change_shop_status(request, pk, Shop.Status.PUBLISHED, "Approve shop")
+
+
+class AdminShopRejectView(APIView):
+    permission_classes = [IsDeveloper]
+
+    def post(self, request, pk):
+        reason = (request.data.get("reason") or "").strip()
+        if not reason:
+            return Response(
+                {"reason": ["A rejection reason is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return _change_shop_status(
+            request, pk, Shop.Status.SUSPENDED, "Reject shop", reason=reason
+        )
 
 
 class AdminShopPublishView(APIView):

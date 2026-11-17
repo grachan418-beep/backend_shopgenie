@@ -172,7 +172,7 @@ class RegisterOwnerSerializer(RegistrationSerializer):
             owner=user,
             name=shop_name,
             phone=shop_phone,
-            status=Shop.Status.DRAFT,
+            status=Shop.Status.PENDING,
         )
         return user, shop
 

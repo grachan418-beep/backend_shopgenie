@@ -58,9 +58,10 @@ class ShopOwnerSerializer(serializers.ModelSerializer):
             "phone",
             "business_hours",
             "status",
+            "rejection_reason",
             "rating",
         ]
-        read_only_fields = ["id", "status", "rating"]
+        read_only_fields = ["id", "status", "rating", "rejection_reason"]
 
     def validate_name(self, value):
         try:

@@ -47,7 +47,7 @@ class AdminShopSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "category", "description", "address", "pincode",
             "latitude", "longitude", "show_location",
-            "phone", "business_hours", "status", "rating",
+            "phone", "business_hours", "status", "rejection_reason", "rating",
             "owner_email", "worker_count", "product_count",
             "created_at", "updated_at",
         ]
@@ -68,7 +68,7 @@ class AdminShopUpdateSerializer(ShopOwnerSerializer):
         fields = [
             "name", "category", "description", "address", "pincode",
             "latitude", "longitude", "show_location", "phone",
-            "business_hours",
+            "business_hours", "rejection_reason",
         ]
         read_only_fields = ["id"]
 

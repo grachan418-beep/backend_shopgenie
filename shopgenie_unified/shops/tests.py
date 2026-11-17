@@ -110,10 +110,10 @@ class MyShopTests(TestCase):
 
     def test_owner_updates_allowed_field(self):
         c = self._auth_owner()
-        resp = c.patch("/api/shops/my_shop/", {"name": "Renamed Shop", "phone": "555-9999"}, format="json")
+        resp = c.patch("/api/shops/my_shop/", {"name": "Renamed Shop", "phone": "9876543210"}, format="json")
         self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
         self.assertEqual(resp.data["name"], "Renamed Shop")
-        self.assertEqual(resp.data["phone"], "555-9999")
+        self.assertEqual(resp.data["phone"], "+919876543210")
         self.shop.refresh_from_db()
         self.assertEqual(self.shop.name, "Renamed Shop")
 

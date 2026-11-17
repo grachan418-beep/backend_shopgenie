@@ -172,7 +172,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                 owner=user,
                 name=shop_name,
                 phone=phone_number,
-                status=Shop.Status.DRAFT,
+                status=Shop.Status.PENDING,
             )
         return user
 

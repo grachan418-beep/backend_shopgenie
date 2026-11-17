@@ -5,6 +5,8 @@ from .views import (
     AdminDashboardView,
     AdminShopListView,
     AdminShopDetailView,
+    AdminShopApproveView,
+    AdminShopRejectView,
     AdminShopPublishView,
     AdminShopUnpublishView,
     AdminShopSuspendView,
@@ -35,6 +37,8 @@ urlpatterns = [
     # Shops
     path("admin/shops/", AdminShopListView.as_view(), name="admin-shop-list"),
     path("admin/shops/<int:pk>/", AdminShopDetailView.as_view(), name="admin-shop-detail"),
+    path("admin/shops/<int:pk>/approve/", AdminShopApproveView.as_view(), name="admin-shop-approve"),
+    path("admin/shops/<int:pk>/reject/", AdminShopRejectView.as_view(), name="admin-shop-reject"),
     path("admin/shops/<int:pk>/publish/", AdminShopPublishView.as_view(), name="admin-shop-publish"),
     path("admin/shops/<int:pk>/unpublish/", AdminShopUnpublishView.as_view(), name="admin-shop-unpublish"),
     path("admin/shops/<int:pk>/suspend/", AdminShopSuspendView.as_view(), name="admin-shop-suspend"),

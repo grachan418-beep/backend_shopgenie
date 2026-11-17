@@ -45,7 +45,7 @@ class ShopViewSet(viewsets.ReadOnlyModelViewSet):
     ordering = ["name"]
 
     def get_permissions(self):
-        if self.action in ["my_shop", "dashboard"]:
+        if self.action in ["my_shop", "dashboard", "resubmit"]:
             return [IsShopOwner()]
         return [permission() for permission in self.permission_classes]
 
@@ -69,6 +69,25 @@ class ShopViewSet(viewsets.ReadOnlyModelViewSet):
         serializer = ShopOwnerSerializer(shop, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        return Response(serializer.data)
+
+    @action(detail=False, methods=["post"], permission_classes=[IsShopOwner], url_path="my_shop/resubmit")
+    def resubmit(self, request):
+        shop = getattr(request.user, "owned_shop", None)
+        if shop is None:
+            return Response(
+                {"detail": "No shop is associated with this user."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if shop.status != Shop.Status.SUSPENDED or not (shop.rejection_reason or "").strip():
+            return Response(
+                {"detail": "Resubmission is only allowed for suspended shops with a rejection reason."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        shop.status = Shop.Status.PENDING
+        # keep original rejection_reason unchanged
+        shop.save(update_fields=["status", "updated_at"])
+        serializer = ShopOwnerSerializer(shop)
         return Response(serializer.data)
 
     @action(detail=False, methods=["get"], permission_classes=[IsShopOwner])

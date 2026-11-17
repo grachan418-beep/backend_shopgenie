@@ -361,7 +361,7 @@ class OwnerRegistrationTests(AuthTestCase):
         # Verify shop exists and is linked
         shop = Shop.objects.get(name="My New Shop")
         self.assertEqual(shop.owner, user)
-        self.assertEqual(shop.status, Shop.Status.DRAFT)
+        self.assertEqual(shop.status, Shop.Status.PENDING)
 
     def test_duplicate_email_rejected(self):
         User.objects.create_user(
@@ -509,7 +509,7 @@ class OwnerRegistrationTests(AuthTestCase):
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         shop = Shop.objects.get(name="My Shop")
-        self.assertEqual(shop.status, Shop.Status.DRAFT)
+        self.assertEqual(shop.status, Shop.Status.PENDING)
 
     def test_owner_registration_creates_exactly_one_associated_shop(self):
         resp = self.client.post(
@@ -528,7 +528,7 @@ class OwnerRegistrationTests(AuthTestCase):
         shops = Shop.objects.filter(owner=user)
         self.assertEqual(shops.count(), 1)
 
-    def test_new_shop_starts_in_draft_status(self):
+    def test_new_shop_starts_in_pending_status(self):
         resp = self.client.post(
             "/api/auth/register/owner/",
             {
@@ -542,7 +542,7 @@ class OwnerRegistrationTests(AuthTestCase):
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.content)
 
         shop = Shop.objects.get(name="My Shop")
-        self.assertEqual(shop.status, Shop.Status.DRAFT)
+        self.assertEqual(shop.status, Shop.Status.PENDING)
 
     def test_password_not_returned_in_response(self):
         resp = self.client.post(

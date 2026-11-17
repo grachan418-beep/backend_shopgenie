@@ -7,3 +7,5 @@ python-dotenv==1.0.1
 django-cors-headers==4.6.0
 PyJWT[crypto]>=2.10,<3.0
 redis>=5.0,<7.0
+Pillow>=10.0.0
+requests>=2.32.0

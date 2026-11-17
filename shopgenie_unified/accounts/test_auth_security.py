@@ -124,7 +124,7 @@ class PublicAuthSecurityTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED, response.content)
         owner = User.objects.get(email="secureowner@example.net")
         shop = Shop.objects.get(owner=owner)
-        self.assertEqual(shop.status, Shop.Status.DRAFT)
+        self.assertEqual(shop.status, Shop.Status.PENDING)
         self.assertEqual(shop.phone, "+919876543210")
 
     def test_registration_conflicts_have_generic_response(self):

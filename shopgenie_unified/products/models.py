@@ -38,6 +38,7 @@ class Product(models.Model):
     brand = models.CharField(max_length=100, blank=True, default='')
     size = models.CharField(max_length=50, blank=True, default='')
     barcode = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True, db_index=True)
     featured = models.BooleanField(default=False, db_index=True)
     image_url = models.URLField(blank=True, default="")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)

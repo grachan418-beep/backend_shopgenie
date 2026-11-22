@@ -47,6 +47,7 @@ class FlutterInvoiceViewSet(viewsets.ViewSet):
         validated = serializer.validated_data
 
         key = validated["idempotency_key"]
+        client_created_at = validated.get("client_created_at")
         raw_items = validated["items"]
 
         # Canonical signature for idempotency payload comparison
@@ -71,6 +72,7 @@ class FlutterInvoiceViewSet(viewsets.ViewSet):
                         request_signature=signature,
                         total_amount=Decimal("0"),
                         status=Invoice.Status.COMPLETED,
+                        client_created_at=client_created_at,
                     )
             except IntegrityError:
                 existing = (
@@ -96,6 +98,7 @@ class FlutterInvoiceViewSet(viewsets.ViewSet):
                         "idempotency_key": existing.idempotency_key,
                         "total_amount": str(existing.total_amount),
                         "status": existing.status,
+                        "client_created_at": existing.client_created_at,
                         "created_at": existing.created_at,
                         "items": items,
                     },
@@ -120,7 +123,14 @@ class FlutterInvoiceViewSet(viewsets.ViewSet):
                     raise ValidationError({"items": f"Product {product.id} is not available"})
                 quantity = Decimal(str(item["quantity"]))
                 if product.stock_quantity < quantity:
-                    raise ValidationError({"items": f"Insufficient stock for {product.name}"})
+                    raise ValidationError({
+                        "detail": f"Insufficient stock for {product.name}",
+                        "items": [{
+                            "product_id": product.id,
+                            "name": product.name,
+                            "available": float(product.stock_quantity),
+                        }],
+                    })
                 # unit_price from client is IGNORED; server price is authoritative
                 unit_price = product.selling_price
                 line_total = unit_price * quantity
@@ -161,6 +171,7 @@ class FlutterInvoiceViewSet(viewsets.ViewSet):
                 "idempotency_key": inv.idempotency_key,
                 "total_amount": str(inv.total_amount),
                 "status": inv.status,
+                "client_created_at": inv.client_created_at,
                 "created_at": inv.created_at,
                 "items": data,
             },

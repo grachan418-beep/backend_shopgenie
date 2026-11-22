@@ -63,6 +63,27 @@ class ProductViewSet(viewsets.ModelViewSet):
         )
 
     def create(self, request, *args, **kwargs):
+        client_uuid_raw = request.data.get("client_uuid")
+        if client_uuid_raw:
+            try:
+                import uuid
+                parsed_uuid = uuid.UUID(str(client_uuid_raw))
+                existing = Product.objects.filter(client_uuid=parsed_uuid).first()
+                if existing:
+                    req_shop = request.data.get("shop")
+                    same_shop = False
+                    if req_shop is not None and str(existing.shop_id) == str(req_shop):
+                        same_shop = True
+                    elif req_shop is None and is_owner_or_worker(request.user, existing.shop):
+                        same_shop = True
+                    if same_shop and is_owner_or_worker(request.user, existing.shop):
+                        return Response(
+                            ProductOwnerSerializer(existing, context={"request": request}).data,
+                            status=status.HTTP_200_OK,
+                        )
+            except (ValueError, TypeError):
+                pass
+
         display_image = request.FILES.get("display_image")
         ai_images = request.FILES.getlist("ai_images") or request.FILES.getlist("ai_images[]")
 

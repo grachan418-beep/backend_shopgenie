@@ -54,6 +54,7 @@ class InvoiceViewSet(viewsets.ViewSet):
                 "idempotency_key": inv.idempotency_key,
                 "total_amount": str(inv.total_amount),
                 "status": inv.status,
+                "client_created_at": inv.client_created_at,
                 "created_at": inv.created_at,
             }
             for inv in invoices
@@ -76,6 +77,7 @@ class InvoiceViewSet(viewsets.ViewSet):
                 "idempotency_key": inv.idempotency_key,
                 "total_amount": str(inv.total_amount),
                 "status": inv.status,
+                "client_created_at": inv.client_created_at,
                 "created_at": inv.created_at,
                 "items": items,
             }
@@ -90,6 +92,7 @@ class InvoiceViewSet(viewsets.ViewSet):
         serializer = InvoiceCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         key = serializer.validated_data["idempotency_key"]
+        client_created_at = serializer.validated_data.get("client_created_at")
         raw_items = serializer.validated_data["items"]
 
         # Canonical signature for idempotency payload comparison
@@ -117,6 +120,7 @@ class InvoiceViewSet(viewsets.ViewSet):
                         request_signature=signature,
                         total_amount=Decimal("0"),
                         status=Invoice.Status.COMPLETED,
+                        client_created_at=client_created_at,
                     )
             except IntegrityError:
                 existing = (
@@ -142,6 +146,7 @@ class InvoiceViewSet(viewsets.ViewSet):
                         "idempotency_key": existing.idempotency_key,
                         "total_amount": str(existing.total_amount),
                         "status": existing.status,
+                        "client_created_at": existing.client_created_at,
                         "created_at": existing.created_at,
                         "items": items,
                     },
@@ -168,7 +173,14 @@ class InvoiceViewSet(viewsets.ViewSet):
                     raise ValidationError({"items": f"Product {product.id} is not available"})
                 quantity = Decimal(str(item["quantity"]))
                 if product.stock_quantity < quantity:
-                    raise ValidationError({"items": f"Insufficient stock for {product.name}"})
+                    raise ValidationError({
+                        "detail": f"Insufficient stock for {product.name}",
+                        "items": [{
+                            "product_id": product.id,
+                            "name": product.name,
+                            "available": float(product.stock_quantity),
+                        }],
+                    })
                 unit_price = product.selling_price
                 line_total = unit_price * quantity
                 total += line_total
@@ -209,6 +221,7 @@ class InvoiceViewSet(viewsets.ViewSet):
                 "idempotency_key": inv.idempotency_key,
                 "total_amount": str(inv.total_amount),
                 "status": inv.status,
+                "client_created_at": inv.client_created_at,
                 "created_at": inv.created_at,
                 "items": data,
             },

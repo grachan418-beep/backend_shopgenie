@@ -64,7 +64,7 @@ class ProductOwnerSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = [
-            "id", "shop", "name", "category", "description", "mrp",
+            "id", "client_uuid", "shop", "name", "category", "description", "mrp",
             "selling_price", "cost_price", "stock_quantity", "unit",
             "image_url", "status", "brand", "size", "barcode", "featured",
             "ai_sync_status", "ai_synced_at",
@@ -82,6 +82,7 @@ class ProductOwnerSerializer(serializers.ModelSerializer):
 
 
 class ProductWriteSerializer(serializers.ModelSerializer):
+    client_uuid = serializers.UUIDField(required=False, allow_null=True, validators=[])
     selling_type = serializers.CharField(write_only=True, required=False)
     quantity = serializers.DecimalField(
         max_digits=12, decimal_places=3, write_only=True, required=False
@@ -93,7 +94,7 @@ class ProductWriteSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = [
-            "id", "shop", "name", "category", "brand", "size", "barcode",
+            "id", "client_uuid", "shop", "name", "category", "brand", "size", "barcode",
             "featured", "description", "mrp", "selling_price", "cost_price",
             "stock_quantity", "unit", "image_url", "status",
             "ai_sync_status", "ai_synced_at",
@@ -118,6 +119,8 @@ class ProductWriteSerializer(serializers.ModelSerializer):
                 mutable_data["unit"] = st
         if "quantity" in mutable_data and "stock_quantity" not in mutable_data:
             mutable_data["stock_quantity"] = mutable_data["quantity"]
+        if "client_uuid" in mutable_data and not mutable_data["client_uuid"]:
+            mutable_data["client_uuid"] = None
         return super().to_internal_value(mutable_data)
 
     def validate(self, attrs):

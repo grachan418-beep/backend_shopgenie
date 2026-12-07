@@ -1,0 +1,512 @@
+﻿
+========== accounts/models.py ==========
+from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
+from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
+from django.utils import timezone
+from .managers import CustomUserManager
+
+
+class Shop(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        PENDING = "PENDING", "Pending verification"
+        PUBLISHED = "PUBLISHED", "Published"
+        SUSPENDED = "SUSPENDED", "Suspended"
+
+    owner = models.OneToOneField(
+        "accounts.CustomUser", on_delete=models.CASCADE, related_name="owned_shop",
+        null=True, blank=True,
+    )
+    name = models.CharField(max_length=200, db_index=True)
+    category = models.CharField(max_length=100, default="General", db_index=True)
+    description = models.TextField(blank=True, default="")
+    address = models.TextField(blank=True, default="")
+    pincode = models.CharField(max_length=6, blank=True, default="")
+    latitude = models.DecimalField(
+        max_digits=10, decimal_places=7, null=True, blank=True
+    )
+    longitude = models.DecimalField(
+        max_digits=10, decimal_places=7, null=True, blank=True
+    )
+    show_location = models.BooleanField(default=False)
+    phone = models.CharField(max_length=30, blank=True, default="")
+    business_hours = models.CharField(max_length=100, blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    rejection_reason = models.CharField(max_length=500, blank=True, default="")
+    rating = models.DecimalField(max_digits=3, decimal_places=2, default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_shops"
+
+    def __str__(self):
+        return self.name
+
+
+class CustomUser(AbstractBaseUser, PermissionsMixin):
+    class Role(models.TextChoices):
+        CUSTOMER = "CUSTOMER", "Customer"
+        SHOP_OWNER = "SHOP_OWNER", "Shop Owner"
+        SHOP_WORKER = "SHOP_WORKER", "Shop Worker"
+        DEVELOPER = "DEVELOPER", "Developer"
+
+    email = models.EmailField(unique=True, db_index=True)
+    username = models.CharField(max_length=150, unique=True, db_index=True)
+    supabase_user_id = models.UUIDField(null=True, blank=True, unique=True)
+    phone_number = models.CharField(max_length=30, blank=True, default="")
+    first_name = models.CharField(max_length=150, blank=True, default="")
+    last_name = models.CharField(max_length=150, blank=True, default="")
+    role = models.CharField(max_length=20, choices=Role.choices, default=Role.CUSTOMER, db_index=True)
+    is_active = models.BooleanField(default=True)
+    is_staff = models.BooleanField(default=False)
+    is_email_verified = models.BooleanField(default=False)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    email_verification_required = models.BooleanField(default=False)
+    date_joined = models.DateTimeField(default=timezone.now)
+    assigned_shop = models.ForeignKey(Shop, on_delete=models.SET_NULL, null=True, blank=True, related_name="workers")
+    is_worker_active = models.BooleanField(default=True)
+    can_view_invoices = models.BooleanField(default=True)
+    can_confirm_bills = models.BooleanField(default=True)
+    can_view_products = models.BooleanField(default=True)
+    can_manage_inventory = models.BooleanField(default=True)
+    worker_name = models.CharField(max_length=150, blank=True, default="")
+    worker_phone = models.CharField(max_length=30, blank=True, default="")
+    worker_code_hash = models.CharField(max_length=256, blank=True, default="")
+    worker_code_version = models.PositiveIntegerField(default=1)
+    worker_last_login_at = models.DateTimeField(null=True, blank=True)
+    worker_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    worker_locked_until = models.DateTimeField(null=True, blank=True)
+
+    objects = CustomUserManager()
+
+    USERNAME_FIELD = "email"
+    REQUIRED_FIELDS = ["username"]
+
+    class Meta:
+        db_table = "shopgenie_users"
+        constraints = [
+            models.UniqueConstraint(
+                Lower("email"),
+                name="unique_customuser_email_ci",
+            ),
+            models.UniqueConstraint(
+                Lower("username"),
+                name="unique_customuser_username_ci",
+            ),
+            models.UniqueConstraint(
+                Lower("worker_name"),
+                "assigned_shop",
+                name="unique_worker_name_per_shop_ci",
+                condition=Q(role="SHOP_WORKER", worker_name__gt=""),
+            )
+        ]
+
+    @property
+    def is_owner(self):
+        return self.role == self.Role.SHOP_OWNER
+
+    @property
+    def is_worker(self):
+        return self.role == self.Role.SHOP_WORKER
+
+    @property
+    def effective_shop(self):
+        if self.role == self.Role.SHOP_OWNER:
+            return getattr(self, "owned_shop", None)
+        if self.role == self.Role.SHOP_WORKER and self.is_worker_active:
+            return self.assigned_shop
+        return None
+
+    def __str__(self):
+        return f"{self.email} [{self.role}]"
+
+
+class Profile(models.Model):
+    supabase_user_id = models.UUIDField(primary_key=True, editable=False)
+    user = models.OneToOneField(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="supabase_profile",
+    )
+    full_name = models.CharField(max_length=150, blank=True, default="")
+    phone_number = models.CharField(max_length=30, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_profiles"
+
+    def __str__(self):
+        return f"Profile for Supabase user {self.supabase_user_id}"
+
+
+class Notification(models.Model):
+    recipient = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name="notifications")
+    title = models.CharField(max_length=200)
+    message = models.TextField()
+    notification_type = models.CharField(max_length=50, default="INFO")
+    is_read = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_notifications"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Notification for {self.recipient.username}: {self.title}"
+
+
+class AuthCodeChallenge(models.Model):
+    class Purpose(models.TextChoices):
+        EMAIL_VERIFICATION = "EMAIL_VERIFICATION", "Email verification"
+        PASSWORD_RESET = "PASSWORD_RESET", "Password reset"
+
+    user = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="auth_code_challenges",
+    )
+    purpose = models.CharField(
+        max_length=24,
+        choices=Purpose.choices,
+        default=Purpose.EMAIL_VERIFICATION,
+    )
+    code_hash = models.CharField(max_length=256)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    used_at = models.DateTimeField(null=True, blank=True)
+    invalidated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "shopgenie_auth_code_challenges"
+        indexes = [
+            models.Index(
+                fields=["user", "purpose", "-created_at"],
+                name="auth_code_user_purpose_idx",
+            ),
+        ]
+
+
+========== admin_panel/models.py ==========
+from django.db import models
+
+
+class AuditLog(models.Model):
+    """Append-only record of every developer action and failed login attempt.
+
+    No API endpoint allows editing or deleting rows.
+    The only way to create rows is via log_admin_action() in this module.
+    """
+
+    class EventType(models.TextChoices):
+        ACTION = "ACTION", "Admin Action"
+        LOGIN_OK = "LOGIN_OK", "Login Success"
+        LOGIN_FAIL = "LOGIN_FAIL", "Login Failure"
+
+    actor_email = models.CharField(max_length=254, db_index=True)
+    actor_role = models.CharField(max_length=20, default="UNKNOWN")
+    event_type = models.CharField(
+        max_length=15,
+        choices=EventType.choices,
+        default=EventType.ACTION,
+        db_index=True,
+    )
+    action = models.CharField(max_length=200, db_index=True)
+    target_model = models.CharField(max_length=100, blank=True, default="")
+    target_id = models.CharField(max_length=64, blank=True, default="")
+    details = models.JSONField(default=dict, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "shopgenie_admin_audit_log"
+        ordering = ["-timestamp"]
+
+    def __str__(self):
+        return f"[{self.timestamp}] {self.actor_email}: {self.action}"
+
+
+def log_admin_action(
+    *,
+    actor_email: str,
+    actor_role: str = "DEVELOPER",
+    event_type: str = AuditLog.EventType.ACTION,
+    action: str,
+    target_model: str = "",
+    target_id: str = "",
+    details: dict | None = None,
+    ip_address: str | None = None,
+):
+    """Helper to create an immutable audit log entry from any view."""
+    AuditLog.objects.create(
+        actor_email=actor_email,
+        actor_role=actor_role,
+        event_type=event_type,
+        action=action,
+        target_model=target_model,
+        target_id=str(target_id),
+        details=details or {},
+        ip_address=ip_address,
+    )
+
+
+def get_client_ip(request) -> str | None:
+    x_forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
+    if x_forwarded:
+        return x_forwarded.split(",")[0].strip()
+    return request.META.get("REMOTE_ADDR")
+
+
+class AppSettings(models.Model):
+    """One row per managed app. Readable by a public endpoint; writable only by developers.
+
+    app_key values: "customer_app", "owner_app"
+    """
+
+    app_key = models.CharField(max_length=50, unique=True, db_index=True)
+    maintenance_mode = models.BooleanField(default=False)
+    maintenance_message = models.TextField(
+        blank=True,
+        default="The app is temporarily unavailable for maintenance. Please try again soon.",
+    )
+    feature_flags = models.JSONField(default=dict, blank=True)
+    min_supported_version = models.CharField(max_length=20, blank=True, default="1.0.0")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.CharField(max_length=254, blank=True, default="")
+
+    class Meta:
+        db_table = "shopgenie_app_settings"
+
+    def __str__(self):
+        return f"AppSettings[{self.app_key}]"
+
+
+========== billing/models.py ==========
+from django.db import models
+from accounts.models import Shop, CustomUser
+from products.models import Product
+
+
+class Invoice(models.Model):
+    class Status(models.TextChoices):
+        COMPLETED = "COMPLETED", "Completed"
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="invoices")
+    created_by = models.ForeignKey(CustomUser, on_delete=models.SET_NULL, null=True, related_name="created_invoices")
+    idempotency_key = models.CharField(max_length=128)
+    request_signature = models.CharField(max_length=128, blank=True, default="")
+    total_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.COMPLETED)
+    client_created_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_invoices"
+        unique_together = ("shop", "idempotency_key")
+
+    def __str__(self):
+        return f"Invoice {self.id} ({self.shop_id})"
+
+
+class InvoiceItem(models.Model):
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="items")
+    product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True, blank=True, related_name="invoice_items")
+    product_name = models.CharField(max_length=200)
+    quantity = models.DecimalField(max_digits=12, decimal_places=3)
+    unit_price = models.DecimalField(max_digits=12, decimal_places=2)
+    line_total = models.DecimalField(max_digits=14, decimal_places=2)
+
+    class Meta:
+        db_table = "shopgenie_invoice_items"
+
+    def __str__(self):
+        return f"{self.product_name} x {self.quantity}"
+
+
+========== inventory/models.py ==========
+from django.db import models
+from products.models import Product
+from accounts.models import CustomUser
+
+
+class StockAdjustment(models.Model):
+    class Reason(models.TextChoices):
+        RESTOCK = "RESTOCK", "Restock"
+        CORRECTION = "CORRECTION", "Correction"
+        DAMAGE = "DAMAGE", "Damage"
+        OTHER = "OTHER", "Other"
+
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="adjustments")
+    actor = models.ForeignKey(CustomUser, on_delete=models.SET_NULL, null=True, related_name="stock_adjustments")
+    delta = models.DecimalField(max_digits=12, decimal_places=3)
+    reason = models.CharField(max_length=20, choices=Reason.choices, default=Reason.OTHER)
+    note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_stock_adjustments"
+        ordering = ["-created_at"]
+
+
+========== products/models.py ==========
+from django.db import models
+from django.core.validators import MinValueValidator
+from accounts.models import Shop
+
+
+def product_image_upload_to(instance, filename):
+    pid = instance.product_id or "temp"
+    kind = instance.kind or "misc"
+    return f"products/{pid}/{kind}/{filename}"
+
+
+class Product(models.Model):
+    class Unit(models.TextChoices):
+        PIECE = "PIECE", "Piece"
+        KG = "KG", "Kilogram"
+        GRAM = "GRAM", "Gram"
+        LITER = "LITER", "Liter"
+
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        PUBLISHED = "PUBLISHED", "Published"
+        ARCHIVED = "ARCHIVED", "Archived"
+
+    class AISyncStatus(models.TextChoices):
+        NOT_SYNCED = "NOT_SYNCED", "Not synced"
+        SYNCED = "SYNCED", "Synced"
+        FAILED = "FAILED", "Failed"
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
+    name = models.CharField(max_length=200, db_index=True)
+    category = models.CharField(max_length=100, default="General", db_index=True)
+    description = models.TextField(blank=True, default="")
+    mrp = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(0)])
+    selling_price = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(0)])
+    cost_price = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(0)])
+    stock_quantity = models.DecimalField(max_digits=12, decimal_places=3, default=0, validators=[MinValueValidator(0)])
+    unit = models.CharField(max_length=10, choices=Unit.choices, default=Unit.PIECE)
+    brand = models.CharField(max_length=100, blank=True, default='')
+    size = models.CharField(max_length=50, blank=True, default='')
+    barcode = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True, db_index=True)
+    featured = models.BooleanField(default=False, db_index=True)
+    image_url = models.URLField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    ai_sync_status = models.CharField(
+        max_length=20,
+        choices=AISyncStatus.choices,
+        default=AISyncStatus.NOT_SYNCED,
+        db_index=True,
+    )
+    ai_synced_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_products"
+
+    def __str__(self):
+        return f"{self.name} ({self.shop_id})"
+
+
+class ProductImage(models.Model):
+    class Kind(models.TextChoices):
+        DISPLAY = "DISPLAY", "Display"
+        AI = "AI", "AI scan"
+
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    kind = models.CharField(
+        max_length=10,
+        choices=Kind.choices,
+        db_index=True,
+    )
+    image = models.ImageField(upload_to=product_image_upload_to)
+    order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "shopgenie_product_images"
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return f"{self.product_id} [{self.kind}] #{self.order}"
+
+
+========== shops/models.py ==========
+from django.db import models
+from django.utils import timezone
+from accounts.models import Shop, CustomUser
+from products.models import Product
+
+
+class Offer(models.Model):
+    class DiscountType(models.TextChoices):
+        PERCENTAGE = "PERCENTAGE", "Percentage"
+        FIXED = "FIXED", "Fixed Amount"
+
+    class Scope(models.TextChoices):
+        STORE_WIDE = "STORE_WIDE", "Store Wide"
+        PRODUCT_SPECIFIC = "PRODUCT_SPECIFIC", "Product Specific"
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="offers")
+    title = models.CharField(max_length=200, db_index=True)
+    description = models.TextField(blank=True, default="")
+    discount_type = models.CharField(max_length=20, choices=DiscountType.choices, default=DiscountType.PERCENTAGE)
+    discount_value = models.DecimalField(max_digits=10, decimal_places=2)
+    scope = models.CharField(max_length=20, choices=Scope.choices, default=Scope.STORE_WIDE)
+    applicable_product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True, blank=True, related_name="offers")
+    start_date = models.DateTimeField(default=timezone.now)
+    end_date = models.DateTimeField()
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_offers"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.title} ({self.shop.name})"
+
+    @property
+    def is_currently_valid(self):
+        now = timezone.now()
+        return self.is_active and self.start_date <= now <= self.end_date
+
+
+class Announcement(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        PUBLISHED = "PUBLISHED", "Published"
+        ARCHIVED = "ARCHIVED", "Archived"
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="announcements")
+    title = models.CharField(max_length=200, db_index=True)
+    content = models.TextField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PUBLISHED, db_index=True)
+    created_by = models.ForeignKey(CustomUser, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "shopgenie_announcements"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.title} ({self.shop.name})"
+
+
+========== workers/models.py ==========
+from django.db import models
+
+# Create your models here.
+

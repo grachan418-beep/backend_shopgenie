@@ -1,9 +1,14 @@
+import base64
+import binascii
+import io
 import logging
 from PIL import Image
 from rest_framework.views import APIView
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.response import Response
 from rest_framework import permissions, status
-from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.exceptions import APIException, ParseError, PermissionDenied
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
 from accounts.models import Shop
 from .models import Product, ProductImage
@@ -13,6 +18,144 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_SCAN_FORMATS = {"JPEG", "JPG", "PNG", "WEBP"}
 MAX_SCAN_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_OWNER_BASE64_LENGTH = 4 * ((MAX_SCAN_SIZE_BYTES + 2) // 3)
+MAX_OWNER_REQUEST_BYTES = MAX_OWNER_BASE64_LENGTH + 4096
+MAX_OWNER_IMAGE_PIXELS = 20_000_000
+OWNER_IMAGE_TYPES = {
+    "JPEG": ("scan.jpg", "image/jpeg"),
+    "PNG": ("scan.png", "image/png"),
+    "WEBP": ("scan.webp", "image/webp"),
+}
+
+
+def _catalog_id(value):
+    value = str(value)
+    if value.isascii() and value.isdecimal() and len(value) <= 19:
+        number = int(value)
+        if 0 < number <= 2**63 - 1:
+            return number
+    return None
+
+
+class OwnerScanPayloadTooLarge(APIException):
+    status_code = status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+    default_detail = "The scan payload or image is too large."
+
+
+class OwnerScanJSONParser(JSONParser):
+    def parse(self, stream, media_type=None, parser_context=None):
+        body = stream.read(MAX_OWNER_REQUEST_BYTES + 1)
+        if len(body) > MAX_OWNER_REQUEST_BYTES:
+            raise OwnerScanPayloadTooLarge
+        try:
+            return super().parse(io.BytesIO(body), media_type, parser_context)
+        except ParseError:
+            raise ParseError("Invalid scan JSON.") from None
+
+
+class OwnerProductMatchView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [OwnerScanJSONParser]
+
+    def post(self, request):
+        user = request.user
+        if not user.is_active or not (user.is_owner or (user.is_worker and user.can_confirm_bills)):
+            raise PermissionDenied("You are not authorized to scan for billing.")
+        shop = user.effective_shop
+        if shop is None:
+            raise PermissionDenied("You are not authorized to scan for billing.")
+
+        data = request.data
+        if not isinstance(data, dict):
+            raise ParseError("A scan JSON object is required.")
+        if data.get("capture_from_esp32") or "esp32_cam_url" in data:
+            raise ParseError("Use the phone camera to scan a product.")
+        encoded_image = data.get("image_base64")
+        if not isinstance(encoded_image, str) or not encoded_image:
+            raise ParseError("A base64 scan image is required.")
+        if len(encoded_image) > MAX_OWNER_BASE64_LENGTH:
+            raise OwnerScanPayloadTooLarge
+        try:
+            image_bytes = base64.b64decode(encoded_image, validate=True)
+        except (ValueError, binascii.Error):
+            raise ParseError("Invalid base64 scan image.") from None
+        if not image_bytes:
+            raise ParseError("A base64 scan image is required.")
+        if len(image_bytes) > MAX_SCAN_SIZE_BYTES:
+            raise OwnerScanPayloadTooLarge
+        try:
+            with Image.open(io.BytesIO(image_bytes), formats=tuple(OWNER_IMAGE_TYPES)) as image:
+                if image.width * image.height > MAX_OWNER_IMAGE_PIXELS:
+                    raise OwnerScanPayloadTooLarge
+                filename, content_type = OWNER_IMAGE_TYPES[image.format]
+                image.load()
+        except Image.DecompressionBombError:
+            raise OwnerScanPayloadTooLarge from None
+        except (EOFError, OSError, SyntaxError, ValueError):
+            raise ParseError("Invalid scan image. Use JPEG, PNG, or WebP.") from None
+
+        threshold = data.get("similarity_threshold", 0)
+        if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+            raise ParseError("Similarity threshold must be a number between 0 and 1.")
+
+        try:
+            result = scan_image(
+                image_bytes=image_bytes,
+                filename=filename,
+                content_type=content_type,
+                owner_shop_id=shop.pk,
+            )
+            if not isinstance(result, dict) or type(result.get("found")) is not bool:
+                raise AIServiceError("Invalid owner scanning response.")
+            product = None
+            if result["found"]:
+                candidate = result.get("product")
+                confidence = result.get("confidence")
+                if (
+                    not isinstance(candidate, dict)
+                    or type(confidence) not in (int, float)
+                    or not 0 <= confidence <= 1
+                ):
+                    raise AIServiceError("Invalid owner scanning result.")
+                product_id = _catalog_id(candidate.get("id"))
+                store_id = candidate.get("store_id")
+                if (
+                    product_id is not None and confidence >= threshold
+                    and (store_id in (None, "") or _catalog_id(store_id) == shop.pk)
+                ):
+                    product = Product.objects.filter(
+                        pk=product_id, shop_id=shop.pk, status=Product.Status.PUBLISHED,
+                    ).first()
+        except AIServiceError:
+            logger.warning("Owner billing scan could not be completed.")
+            return Response(
+                {"detail": "Product scanning is temporarily unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        if product is None:
+            return Response({
+                "match_type": "UNKNOWN",
+                "matched_product": None,
+                "candidates": [],
+                "message": "No matching product. Select a product manually.",
+            })
+
+        return Response({
+            "match_type": "PRODUCT",
+            "matched_product": {
+                "product_id": product.pk,
+                "name": product.name,
+                "category": product.category,
+                "selling_type": "KG" if product.unit == Product.Unit.KG else "UNIT",
+                "cost_price": float(product.cost_price),
+                "price_per_unit": float(product.selling_price),
+                "quantity": float(product.stock_quantity),
+                "unit": product.unit,
+            },
+            "similarity": confidence,
+            "candidates": [],
+        })
 
 
 class ProductScanView(APIView):
@@ -98,8 +241,64 @@ class ProductScanView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        # 5. Post-process AI response:
-        # Replace "image" with backend's display_image_url when DISPLAY image exists
+        # Keep the AI candidate for the separately authorized shop lookup.
+        matched_prod = ai_result.get("product")
+        all_matching = ai_result.get("all_matching_products") or []
+        suggestions = ai_result.get("suggestions") or []
+        shops = ai_result.get("shops") or []
+        product_ids = {
+            product_id
+            for item in [matched_prod, *all_matching, *suggestions]
+            if isinstance(item, dict)
+            if (product_id := _catalog_id(item.get("id"))) is not None
+        }
+        public_product_shops = dict(
+            Product.objects.filter(
+                pk__in=product_ids,
+                status=Product.Status.PUBLISHED,
+                shop__status=Shop.Status.PUBLISHED,
+            ).values_list("pk", "shop_id")
+        )
+
+        def is_public(item):
+            if not isinstance(item, dict):
+                return False
+            shop_id = public_product_shops.get(_catalog_id(item.get("id")))
+            store_id = item.get("store_id")
+            return shop_id is not None and (
+                store_id in (None, "") or _catalog_id(store_id) == shop_id
+            )
+
+        if "suggestions" in ai_result:
+            ai_result["suggestions"] = [item for item in suggestions if is_public(item)]
+
+        if (matched_prod is not None or ai_result.get("found")) and not is_public(matched_prod):
+            ai_result.update(
+                found=False,
+                has_stock_nearby=False,
+                confidence=0.0,
+                product=None,
+                shops=[],
+                all_matching_products=[],
+                message="No matching product found.",
+            )
+        else:
+            public_matches = [item for item in all_matching if is_public(item)]
+            public_shop_ids = {
+                public_product_shops[_catalog_id(item["id"])] for item in public_matches
+            }
+            public_shops = [
+                shop for shop in shops
+                if isinstance(shop, dict) and _catalog_id(shop.get("shop_id")) in public_shop_ids
+            ]
+            if "all_matching_products" in ai_result:
+                ai_result["all_matching_products"] = public_matches
+            if "shops" in ai_result:
+                ai_result["shops"] = public_shops
+            if len(public_shops) != len(shops) or len(public_matches) != len(all_matching):
+                ai_result["has_stock_nearby"] = bool(public_shops)
+
+        # Prefer Django's display image on surviving public results.
         def _get_display_url(pid_val):
             try:
                 pid_int = int(pid_val)
@@ -113,19 +312,11 @@ class ProductScanView(APIView):
                 pass
             return None
 
-        matched_prod = ai_result.get("product")
-        if matched_prod and isinstance(matched_prod, dict) and matched_prod.get("id"):
-            disp_url = _get_display_url(matched_prod["id"])
-            if disp_url:
-                matched_prod["image"] = disp_url
-
-        all_matching = ai_result.get("all_matching_products") or []
-        if isinstance(all_matching, list):
-            for item in all_matching:
-                if isinstance(item, dict) and item.get("id"):
-                    disp_url = _get_display_url(item["id"])
-                    if disp_url:
-                        item["image"] = disp_url
+        for item in [ai_result.get("product"), *(ai_result.get("all_matching_products") or [])]:
+            if item:
+                disp_url = _get_display_url(item["id"])
+                if disp_url:
+                    item["image"] = disp_url
 
         # 6. Check optional shop_id parameter
         shop_id_val = request.data.get("shop_id")
@@ -187,3 +378,24 @@ class ProductScanView(APIView):
         ai_result["shop_product"] = shop_product_payload
         return Response(ai_result, status=status.HTTP_200_OK)
 
+
+
+
+
+class GuestProductScanThrottle(SimpleRateThrottle):
+    scope = "guest_product_scan"
+    rate = "12/min"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
+
+
+class GuestProductScanView(ProductScanView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [GuestProductScanThrottle]
+
+    def post(self, request, *args, **kwargs):
+        if "shop_id" in request.data:
+            return Response({"shop_id": ["Shop-specific scans require the Owner App."]}, status=400)
+        return super().post(request, *args, **kwargs)

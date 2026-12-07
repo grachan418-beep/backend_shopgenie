@@ -3,6 +3,7 @@ import secrets
 import string
 
 from django.contrib.auth.hashers import check_password, make_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.views import APIView
@@ -26,7 +27,9 @@ from .serializers import (
     SupabaseProfileUpdateSerializer,
 )
 from .models import CustomUser, Profile, Shop, Notification
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from .authentication import SupabaseJWTAuthentication
+from .input_validation import normalize_indian_phone, validate_person_or_shop_name
 from .email_verification import (
     is_email_access_allowed,
     reset_password_with_code,
@@ -192,6 +195,107 @@ class CurrentUserView(APIView):
 
 class SupabaseProfileView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_authenticators(self):
+        if self.request.method == "POST":
+            return []
+        return super().get_authenticators()
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [AllowAny()]
+        return super().get_permissions()
+
+    def get_throttles(self):
+        if self.request.method == "POST":
+            return [LoginThrottle()]
+        return super().get_throttles()
+
+    def post(self, request):
+        authenticator = SupabaseJWTAuthentication()
+        identity = authenticator.verified_identity(request)
+        if identity is None or not authenticator.is_google_identity(identity[2]):
+            raise PermissionDenied("Verified Google sign-in is required.")
+        subject, email, _ = identity
+
+        serializer = SupabaseProfileUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        for field in ("full_name", "shop_name", "phone_number"):
+            if not data.get(field):
+                raise ValidationError({field: "This field is required."})
+        try:
+            full_name = validate_person_or_shop_name(data["full_name"])
+            shop_name = validate_person_or_shop_name(data["shop_name"])
+            phone = normalize_indian_phone(data["phone_number"])
+        except DjangoValidationError as error:
+            raise ValidationError(error.messages) from error
+
+        if not self._google_email_confirmed(subject, email):
+            raise PermissionDenied("Your Google email could not be verified.")
+
+        try:
+            with transaction.atomic():
+                user = CustomUser.objects.filter(supabase_user_id=subject).first()
+                if user is not None:
+                    if (not user.is_owner or not user.is_active or not user.is_email_verified
+                            or user.is_staff or user.is_superuser or user.email.lower() != email):
+                        raise PermissionDenied("Use your existing account sign-in method.")
+                    return Response(self._payload(Profile.objects.get(user=user)))
+                existing = CustomUser.objects.select_for_update().filter(email__iexact=email).first()
+                if existing is not None:
+                    if (not existing.is_owner or not existing.is_active
+                            or existing.is_staff or existing.is_superuser
+                            or existing.supabase_user_id is not None
+                            or not existing.has_usable_password()
+                            or Profile.objects.filter(user=existing).exists()):
+                        raise PermissionDenied("Use your existing account sign-in method.")
+                    password = request.data.get("existing_password")
+                    if (not isinstance(password, str) or len(password) > 1024
+                            or not check_password(password, existing.password)):
+                        raise PermissionDenied({
+                            "detail": "Enter the correct password for your existing ShopGenie owner account.",
+                            "code": "existing_owner_confirmation_required",
+                        })
+                    existing.supabase_user_id = subject
+                    existing.is_email_verified = True
+                    existing.email_verification_required = False
+                    existing.verified_at = existing.verified_at or timezone.now()
+                    existing.save(update_fields=[
+                        "supabase_user_id", "is_email_verified",
+                        "email_verification_required", "verified_at",
+                    ])
+                    profile = Profile.objects.create(
+                        user=existing, supabase_user_id=subject,
+                        full_name=" ".join(filter(None, (existing.first_name, existing.last_name))) or full_name,
+                        phone_number=existing.phone_number,
+                    )
+                    return Response(self._payload(profile))
+                first_name, _, last_name = full_name.partition(" ")
+                user = CustomUser.objects.create_user(
+                    email=email, username=f"supabase_{subject.hex}", first_name=first_name,
+                    last_name=last_name, role=CustomUser.Role.SHOP_OWNER,
+                    supabase_user_id=subject, is_email_verified=True,
+                    verified_at=timezone.now(), phone_number=phone,
+                )
+                profile = Profile.objects.create(
+                    user=user, supabase_user_id=subject, full_name=full_name, phone_number=phone,
+                )
+                Shop.objects.create(owner=user, name=shop_name, phone=phone, status=Shop.Status.PENDING)
+        except IntegrityError as error:
+            raise PermissionDenied("Use your existing account sign-in method.") from error
+        return Response(self._payload(profile), status=status.HTTP_201_CREATED)
+
+    @staticmethod
+    def _google_email_confirmed(subject, email):
+        # Auth owns verification. Supabase user metadata is editable.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT EXISTS (SELECT 1 FROM auth.users "
+                "WHERE id = %s AND lower(email) = %s AND email_confirmed_at IS NOT NULL)",
+                [subject, email],
+            )
+            return cursor.fetchone()[0]
 
     @staticmethod
     def _payload(profile):

@@ -77,6 +77,8 @@ def scan_image(
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
     radius_km: float = 5.0,
+    *,
+    owner_shop_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Calls POST {AI_SERVICE_URL}/scan multipart."""
     base_url = getattr(settings, "AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
@@ -94,8 +96,25 @@ def scan_image(
     if longitude is not None:
         data["longitude"] = longitude
 
+    headers = _get_headers()
+    request_options = {}
+    if owner_shop_id is not None:
+        if not headers.get("X-Internal-Key"):
+            raise AIServiceError("Owner scanning authentication is unavailable.")
+        data.update(scope="owner", shop_id=owner_shop_id)
+        request_options["allow_redirects"] = False
+
     try:
-        response = requests.post(url, headers=_get_headers(), files=files, data=data, timeout=timeout)
+        response = requests.post(
+            url, headers=headers, files=files, data=data, timeout=timeout, **request_options
+        )
+        if owner_shop_id is not None:
+            if response.status_code != 200:
+                raise AIServiceError("Owner scanning service returned an error.", response.status_code)
+            result = response.json()
+            if not isinstance(result, dict):
+                raise AIServiceError("Invalid owner scanning response.")
+            return result
         if response.status_code >= 400:
             raise AIServiceError(
                 f"AI service error during scan: {response.text}",
@@ -104,6 +123,12 @@ def scan_image(
             )
         return response.json()
     except requests.exceptions.RequestException as exc:
+        if owner_shop_id is not None:
+            raise AIServiceError("Owner scanning service request failed.") from None
         logger.error(f"Failed to connect to AI service for scan_image: {exc}")
         raise AIServiceError(f"AI service connection failed: {exc}") from exc
+    except ValueError:
+        if owner_shop_id is not None:
+            raise AIServiceError("Invalid owner scanning response.") from None
+        raise
 

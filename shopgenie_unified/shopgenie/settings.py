@@ -29,6 +29,7 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "django_filters",
     "accounts",
+    "customer_activity",
     "products",
     "inventory",
     "billing",
@@ -107,6 +108,12 @@ else:
     }
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+CUSTOMER_OAUTH_SUPABASE_KEY = os.getenv("CUSTOMER_OAUTH_SUPABASE_KEY", "").strip()
+CUSTOMER_OAUTH_REDIRECTS = tuple(
+    item.strip() for item in os.getenv(
+        "CUSTOMER_OAUTH_REDIRECTS", "http://127.0.0.1:8766/" if DEBUG else ""
+    ).split(",") if item.strip()
+)
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "").strip()
 SUPABASE_JWKS_URL = os.getenv(
     "SUPABASE_JWKS_URL",

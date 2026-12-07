@@ -8,7 +8,7 @@ from django.utils import timezone
 from jwt import PyJWKClient, PyJWKClientError
 from jwt.exceptions import PyJWTError
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from .email_verification import is_email_access_allowed
@@ -20,7 +20,7 @@ ALLOWED_SUPABASE_ALGORITHMS = {"ES256", "RS256", "EdDSA", "HS256"}
 class SupabaseJWTAuthentication(BaseAuthentication):
     _jwks_client = None
 
-    def authenticate(self, request):
+    def verified_identity(self, request):
         authorization = get_authorization_header(request).split()
         if not authorization or authorization[0].lower() != b"bearer":
             return None
@@ -53,14 +53,47 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             email = email_claim.strip().lower()
             if not email:
                 raise ValueError("The token does not contain an email.")
-            user = self._get_or_create_user(supabase_user_id, email, claims)
         except (KeyError, TypeError, ValueError, PyJWTError, PyJWKClientError) as error:
             raise AuthenticationFailed("Invalid Supabase access token.") from error
+        return supabase_user_id, email, claims
+
+    @staticmethod
+    def is_google_identity(claims):
+        metadata = claims.get("app_metadata")
+        if not isinstance(metadata, dict):
+            return False
+        providers = metadata.get("providers")
+        methods = claims.get("amr")
+        return metadata.get("provider") == "google" or (
+            isinstance(providers, list) and "google" in providers
+            and isinstance(methods, list)
+            and any(isinstance(method, dict) and method.get("method") == "oauth"
+                    for method in methods)
+        )
+
+    def authenticate(self, request):
+        identity = self.verified_identity(request)
+        if identity is None:
+            return None
+        supabase_user_id, email, claims = identity
+        try:
+            if self.is_google_identity(claims):
+                user = get_user_model().objects.filter(
+                    supabase_user_id=supabase_user_id, email__iexact=email,
+                    role=get_user_model().Role.SHOP_OWNER, is_active=True,
+                    is_email_verified=True, is_staff=False, is_superuser=False,
+                ).first()
+                if user is None:
+                    raise PermissionDenied({
+                        "detail": "Complete owner registration or use your existing sign-in method.",
+                        "code": "google_owner_registration_required",
+                    })
+            else:
+                user = self._get_or_create_user(supabase_user_id, email, claims)
         except IntegrityError as error:
             raise AuthenticationFailed(
                 "The Supabase account conflicts with an existing profile."
             ) from error
-
         return user, claims
 
     def _decode_token(self, token, issuer):
@@ -191,10 +224,8 @@ class WorkerJWTAuthentication(JWTAuthentication):
                 or str(token_version) != str(user.worker_code_version)
             ):
                 raise AuthenticationFailed("Shopkeeper access has been revoked. Sign in again.")
-        elif user.role in (user.Role.CUSTOMER, user.Role.SHOP_OWNER) and not user.is_superuser:
-            raise AuthenticationFailed(
-                "Shop owner and customer API requests require a Supabase access token."
-            )
+        elif user.is_owner and not user.is_superuser:
+            raise AuthenticationFailed("Shop owner API requests require a Supabase access token.")
         elif not user.is_superuser and not is_email_access_allowed(user):
             raise AuthenticationFailed(
                 {

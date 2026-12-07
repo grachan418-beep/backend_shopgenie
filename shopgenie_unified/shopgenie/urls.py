@@ -22,6 +22,7 @@ urlpatterns = [
     path("api/", api_root, name="api-root"),
     path("api/profile/", SupabaseProfileView.as_view(), name="supabase-profile"),
     path("api/auth/", include("accounts.urls")),
+    path("api/customer/", include("customer_activity.urls")),
     path("api/products/", include("products.urls")),
     path("api/inventory/", include("inventory.urls")),
     path("api/invoices/", include("billing.urls")),

@@ -6,6 +6,7 @@ ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 ALLOWED_PIL_FORMATS = {"JPEG", "PNG", "WEBP"}
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
 MIN_DIMENSION = 224
+MAX_PIXELS = 20_000_000
 
 
 def validate_image_file(file, field_name="image"):
@@ -43,6 +44,8 @@ def validate_image_file(file, field_name="image"):
                 {field_name: ["Unsupported image format. Allowed formats: JPEG, PNG, WEBP."]}
             )
         width, height = img.size
+        if width * height > MAX_PIXELS or getattr(img, "is_animated", False):
+            raise serializers.ValidationError({field_name: ["Use a single still image of at most 20 megapixels."]})
         if width < MIN_DIMENSION or height < MIN_DIMENSION:
             raise serializers.ValidationError(
                 {
@@ -51,12 +54,13 @@ def validate_image_file(file, field_name="image"):
                     ]
                 }
             )
+        img.load()
     except serializers.ValidationError:
         raise
-    except Exception as exc:
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise serializers.ValidationError(
-            {field_name: [f"Invalid or unreadable image file: {exc}"]}
-        )
+            {field_name: ["Invalid or unreadable image file."]}
+        ) from exc
     finally:
         file.seek(0)
 

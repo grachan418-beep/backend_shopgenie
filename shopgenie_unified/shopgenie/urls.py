@@ -1,8 +1,11 @@
+import posixpath
+
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path, include
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
+from django.views.static import serve
 from accounts.views import SupabaseProfileView
 
 
@@ -36,5 +39,12 @@ urlpatterns = [
     path("api/", include("admin_panel.urls")),
 ]
 
+def serve_public_media(request, path, **kwargs):
+    parts = posixpath.normpath(path.replace("\\", "/")).lstrip("/").split("/")
+    if len(parts) >= 3 and parts[0].lower() == "products" and parts[2].upper() == "AI":
+        raise Http404
+    return serve(request, path, **kwargs)
+
+
 if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+    urlpatterns += static(settings.MEDIA_URL, view=serve_public_media, document_root=settings.MEDIA_ROOT)

@@ -44,15 +44,27 @@ if ($UseSqlite) {
     $env:DB_ENGINE = 'django.db.backends.sqlite3'
     $env:DB_NAME = Join-Path $PSScriptRoot 'shopgenie_lan.sqlite3'
     Write-Host "Using local SQLite database: $env:DB_NAME"
-    python manage.py migrate --noinput
+    # Set the override inside Python so dotenv cannot restore a production URL
+    # when PowerShell removes an empty environment variable.
+    $sqliteManage = 'import os, runpy, sys; os.environ[''DATABASE_URL''] = ''''; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name=''__main__'')'
+    $managePath = Join-Path $PSScriptRoot 'manage.py'
+    python -c $sqliteManage $managePath migrate --noinput
     if ($LASTEXITCODE -ne 0) {
         throw "SQLite migrations failed with exit code $LASTEXITCODE."
+    }
+    python -c $sqliteManage $managePath createcachetable shopgenie_cache
+    if ($LASTEXITCODE -ne 0) {
+        throw "SQLite throttle cache setup failed with exit code $LASTEXITCODE."
     }
 }
 
 Write-Host "ShopGenie API will be available to devices on this Wi-Fi at http://${lanAddress}:8000/api/"
 Write-Host 'Keep this terminal open. Use a trusted private Wi-Fi network; this is a development server.'
-python manage.py runserver 0.0.0.0:8000
+if ($UseSqlite) {
+    python -c $sqliteManage $managePath runserver 0.0.0.0:8000
+} else {
+    python manage.py runserver 0.0.0.0:8000
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Django exited with code $LASTEXITCODE."
 }

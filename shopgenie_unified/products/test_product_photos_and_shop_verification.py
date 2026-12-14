@@ -1,4 +1,5 @@
 import io
+from unittest.mock import patch
 from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
@@ -382,6 +383,18 @@ class ShopVerificationAndProductPhotosTests(TestCase):
         self.assertEqual(upload_res.data["ai_image_count"], 3)
         self.assertTrue(bool(upload_res.data["display_image_url"]))
 
+        path = f"/api/products/{product.pk}/images/"
+        over_limit = self.client.post(
+            path, {"ai_images": [make_test_image("extra.jpg")]}, format="multipart",
+        )
+        self.assertEqual(over_limit.status_code, 400)
+        self.assertEqual(product.images.filter(kind=ProductImage.Kind.AI).count(), 3)
+        with patch("products.views.sync_product_to_ai") as sync:
+            with self.captureOnCommitCallbacks(execute=True):
+                retry = self.client.post(path, {"retry": "true"}, format="multipart")
+            self.assertEqual(retry.status_code, 202)
+            sync.assert_called_once_with(product.pk)
+
         disp_img = product.images.get(kind=ProductImage.Kind.DISPLAY)
         ai_images = list(product.images.filter(kind=ProductImage.Kind.AI))
 
@@ -398,6 +411,45 @@ class ShopVerificationAndProductPhotosTests(TestCase):
         del_ai_res2 = self.client.delete(f"/api/products/{product.pk}/images/{ai_images[1].pk}/")
         self.assertEqual(del_ai_res2.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(product.images.filter(kind=ProductImage.Kind.AI).count(), 2)
+
+    def test_invalid_replacement_preserves_existing_display_and_photos(self):
+        self.client.force_authenticate(user=self.owner_b)
+        product = Product.objects.create(
+            shop=self.shop_b, name="Fixture", mrp=50, selling_price=40, cost_price=30,
+        )
+        original = ProductImage.objects.create(
+            product=product, kind=ProductImage.Kind.DISPLAY, image=make_test_image("old.jpg"),
+        )
+        path = f"/api/products/{product.id}/images/"
+        response = self.client.post(path, {
+            "display_image": make_test_image("new.jpg"), "replace_ai": "true",
+            "ai_images": [make_test_image("one.jpg")],
+        }, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(list(product.images.values_list("id", flat=True)), [original.id])
+        self.assertTrue(original.image.storage.exists(original.image.name))
+        self.assertEqual(self.client.get(path).data["images"][0]["id"], original.id)
+        preview = self.client.get(f"{path}{original.id}/")
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview["Cache-Control"], "private, no-store")
+        preview.close()
+
+        self.client.force_authenticate(user=self.owner_a)
+        self.assertEqual(self.client.get(path).status_code, 403)
+        self.assertEqual(self.client.get(f"{path}{original.id}/").status_code, 403)
+        self.assertEqual(self.client.post(path, {"retry": "true"}, format="multipart").status_code, 403)
+
+    def test_owner_cannot_move_product_to_other_shop(self):
+        self.client.force_authenticate(user=self.owner_b)
+        product = Product.objects.create(
+            shop=self.shop_b, name="Fixture", mrp=50, selling_price=40, cost_price=30,
+        )
+        response = self.client.patch(
+            f"/api/products/{product.id}/", {"shop": self.shop_a.id}, format="json",
+        )
+        self.assertEqual(response.status_code, 403)
+        product.refresh_from_db()
+        self.assertEqual(product.shop_id, self.shop_b.id)
 
     def test_permission_checks_on_product_and_images(self):
         # 1. Anonymous user blocked

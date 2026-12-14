@@ -1,5 +1,7 @@
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
+from django.http import FileResponse
+from django.shortcuts import get_object_or_404
 from rest_framework import viewsets, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -9,6 +11,7 @@ from rest_framework.exceptions import PermissionDenied
 from accounts.models import Shop
 from .models import Product, ProductImage
 from .serializers import (
+    ProductImageSerializer,
     ProductPublicSerializer,
     ProductOwnerSerializer,
     ProductWriteSerializer,
@@ -44,7 +47,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         if self.action in ("create", "update", "partial_update"):
             return ProductWriteSerializer
         user = self.request.user
-        if user.is_authenticated and (user.is_owner or user.is_worker):
+        if user.is_authenticated and (user.is_owner or user.is_worker) and user.effective_shop:
             return ProductOwnerSerializer
         return ProductPublicSerializer
 
@@ -62,6 +65,7 @@ class ProductViewSet(viewsets.ModelViewSet):
             shop__status=Shop.Status.PUBLISHED,
         )
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         client_uuid_raw = request.data.get("client_uuid")
         if client_uuid_raw:
@@ -167,6 +171,8 @@ class ProductViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         if not is_owner_or_worker(self.request.user, serializer.instance.shop):
             raise PermissionDenied()
+        if serializer.validated_data.get("shop", serializer.instance.shop) != serializer.instance.shop:
+            raise PermissionDenied("A product cannot be moved to another shop.")
         serializer.save()
 
     def perform_destroy(self, instance):
@@ -181,9 +187,21 @@ class ProductImageUploadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser]
 
+    def get(self, request, product_id):
+        product = get_object_or_404(Product, pk=product_id)
+        if not is_owner_or_worker(request.user, product.shop):
+            raise PermissionDenied("You do not have permission to manage images for this product.")
+        return Response({
+            "images": ProductImageSerializer(
+                product.images.all(), many=True, context={"request": request}
+            ).data,
+            "ai_sync_status": product.ai_sync_status,
+        })
+
+    @transaction.atomic
     def post(self, request, product_id):
         try:
-            product = Product.objects.get(pk=product_id)
+            product = Product.objects.select_for_update().get(pk=product_id)
         except Product.DoesNotExist:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -193,11 +211,31 @@ class ProductImageUploadView(APIView):
         display_image = request.FILES.get("display_image")
         ai_images = request.FILES.getlist("ai_images") or request.FILES.getlist("ai_images[]")
 
+        if not display_image and not ai_images and request.data.get("retry") in ("true", "1"):
+            if (product.status != Product.Status.PUBLISHED
+                    or not product.images.filter(kind=ProductImage.Kind.DISPLAY).exists()
+                    or product.images.filter(kind=ProductImage.Kind.AI).count() < 2):
+                return Response({"detail": "Add a display image and at least two AI photos to a published product."},
+                                status=status.HTTP_400_BAD_REQUEST)
+            transaction.on_commit(lambda: sync_product_to_ai(product.pk))
+            return Response({"detail": "Enrollment requested."}, status=status.HTTP_202_ACCEPTED)
+
         if not display_image and not ai_images:
             return Response(
                 {"detail": "At least one of 'display_image' or 'ai_images' must be provided."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        replace_ai = str(
+            request.data.get("replace_ai", request.data.get("replace", ""))
+        ).lower() in ("true", "1")
+        current_count = product.images.filter(kind=ProductImage.Kind.AI).count()
+        if ai_images and (
+            (replace_ai and not 2 <= len(ai_images) <= 3)
+            or (not replace_ai and current_count + len(ai_images) > 3)
+        ):
+            return Response({"ai_images": ["Replace with 2-3 AI photos or add up to 3 total."]},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         errors = {}
         if display_image:
@@ -222,10 +260,8 @@ class ProductImageUploadView(APIView):
         # Handle display image update/replacement
         if display_image:
             for old_disp in product.images.filter(kind=ProductImage.Kind.DISPLAY):
-                try:
-                    old_disp.image.delete(save=False)
-                except Exception:
-                    pass
+                if old_disp.image:
+                    transaction.on_commit(lambda image=old_disp.image: image.delete(save=False), robust=True)
                 old_disp.delete()
 
             disp = ProductImage.objects.create(
@@ -238,20 +274,10 @@ class ProductImageUploadView(APIView):
             product.save(update_fields=["image_url"])
         # Handle AI images update/replacement/addition
         if ai_images:
-            replace_ai = str(
-                request.data.get("replace_ai", request.data.get("replace", ""))
-            ).lower() in ("true", "1")
             if replace_ai:
-                if not (2 <= len(ai_images) <= 3):
-                    return Response(
-                        {"ai_images": [f"When replacing, between 2 and 3 AI images are required (received {len(ai_images)})."]},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
                 for old_ai in product.images.filter(kind=ProductImage.Kind.AI):
-                    try:
-                        old_ai.image.delete(save=False)
-                    except Exception:
-                        pass
+                    if old_ai.image:
+                        transaction.on_commit(lambda image=old_ai.image: image.delete(save=False), robust=True)
                     old_ai.delete()
 
                 for idx, ai_file in enumerate(ai_images, start=1):
@@ -276,6 +302,9 @@ class ProductImageUploadView(APIView):
             product.status = Product.Status.PUBLISHED
             product.save(update_fields=["status"])
 
+        product.ai_sync_status = Product.AISyncStatus.NOT_SYNCED
+        product.ai_synced_at = None
+        product.save(update_fields=["ai_sync_status", "ai_synced_at"])
         prod_pk = product.pk
         transaction.on_commit(lambda: sync_product_to_ai(prod_pk))
 
@@ -288,9 +317,23 @@ class ProductImageUploadView(APIView):
 class ProductImageDeleteView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    def get(self, request, product_id, image_id):
+        product = get_object_or_404(Product, pk=product_id)
+        if not is_owner_or_worker(request.user, product.shop):
+            raise PermissionDenied("You do not have permission to manage images for this product.")
+        image = get_object_or_404(product.images, pk=image_id)
+        try:
+            file = image.image.open("rb")
+        except (OSError, ValueError):
+            return Response({"detail": "Image unavailable."}, status=status.HTTP_404_NOT_FOUND)
+        response = FileResponse(file)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    @transaction.atomic
     def delete(self, request, product_id, image_id):
         try:
-            product = Product.objects.get(pk=product_id)
+            product = Product.objects.select_for_update().get(pk=product_id)
         except Product.DoesNotExist:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -316,12 +359,13 @@ class ProductImageDeleteView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        try:
-            image_obj.image.delete(save=False)
-        except Exception:
-            pass
+        if image_obj.image:
+            transaction.on_commit(lambda: image_obj.image.delete(save=False), robust=True)
         image_obj.delete()
 
+        product.ai_sync_status = Product.AISyncStatus.NOT_SYNCED
+        product.ai_synced_at = None
+        product.save(update_fields=["ai_sync_status", "ai_synced_at"])
         prod_pk = product.pk
         transaction.on_commit(lambda: sync_product_to_ai(prod_pk))
 

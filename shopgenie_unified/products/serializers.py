@@ -1,3 +1,4 @@
+from django.urls import reverse
 from rest_framework import serializers
 from .models import Product, ProductImage
 
@@ -30,7 +31,8 @@ class ProductImageSerializer(serializers.ModelSerializer):
         if not obj.image:
             return ""
         request = self.context.get("request")
-        return request.build_absolute_uri(obj.image.url) if request else obj.image.url
+        path = reverse("product-image-delete", args=[obj.product_id, obj.pk])
+        return request.build_absolute_uri(path) if request else path
 
 
 class ProductPublicSerializer(serializers.ModelSerializer):

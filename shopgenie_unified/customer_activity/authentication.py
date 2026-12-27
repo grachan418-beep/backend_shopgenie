@@ -19,7 +19,7 @@ from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, Va
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.authentication import SupabaseJWTAuthentication
+from accounts.authentication import SupabaseJWTAuthentication, can_link_legacy_account, link_legacy_account
 from accounts.input_validation import validate_person_or_shop_name
 from accounts.models import CustomUser, Profile
 from accounts.throttles import LoginThrottle
@@ -29,6 +29,7 @@ from .models import CustomerPresentationProfile
 
 SESSION_SALT = "shopgenie.customer.session.v1"
 SESSION_AGE = 12 * 60 * 60
+LINK_SALT = "shopgenie.customer.link.v1"
 
 
 def customer_session(user):
@@ -142,9 +143,11 @@ class CustomerGoogleSessionView(APIView):
     throttle_classes = [LoginThrottle]
 
     def post(self, request):
-        request = self._exchange_code(request.data)
+        if isinstance(request.data, Mapping) and "link_challenge" in request.data:
+            return self._confirm_link(request)
+        google_request = self._exchange_code(request.data)
         authenticator = SupabaseJWTAuthentication()
-        identity = authenticator.verified_identity(request)
+        identity = authenticator.verified_identity(google_request)
         if identity is None or not authenticator.is_google_identity(identity[2]):
             raise PermissionDenied("Verified Google sign-in is required.")
         subject, email, claims = identity
@@ -158,7 +161,24 @@ class CustomerGoogleSessionView(APIView):
             with transaction.atomic():
                 user = CustomUser.objects.select_for_update().filter(supabase_user_id=subject).first()
                 if user is None:
-                    if CustomUser.objects.filter(email__iexact=email).exists():
+                    existing = CustomUser.objects.select_for_update().filter(email__iexact=email).first()
+                    if existing is not None:
+                        if can_link_legacy_account(existing):
+                            # Only issue a short-lived proof on a secure connection.
+                            if request.is_secure():
+                                challenge = signing.dumps({
+                                    "account": existing.pk, "subject": str(subject),
+                                    "email": email, "name": google_display_name(claims),
+                                }, salt=LINK_SALT)
+                                return Response(
+                                    {"code": "account_link_required", "link_challenge": challenge},
+                                    status=403, headers={"Cache-Control": "no-store"},
+                                )
+                            if existing.is_owner:
+                                raise PermissionDenied({
+                                    "detail": "Confirm your existing Owner password in the Owner app.",
+                                    "code": "existing_owner_link_required",
+                                })
                         raise PermissionDenied("This email is already registered with another sign-in identity.")
                     user = CustomUser.objects.create_user(
                         email=email,
@@ -177,16 +197,41 @@ class CustomerGoogleSessionView(APIView):
                         user.first_name, _, user.last_name = name.partition(" ")
                         user.save(update_fields=["first_name", "last_name"])
                 elif user.is_owner:
-                    name = google_display_name(claims)
-                    if name:
-                        CustomerPresentationProfile.objects.get_or_create(
-                            account=user, defaults={"full_name": name},
-                        )
+                    self._ensure_customer_profile(user, google_display_name(claims))
         except IntegrityError as exc:
             raise PermissionDenied("This identity could not be linked. Please retry.") from exc
+        return self._session_response(user)
+
+    @staticmethod
+    def _ensure_customer_profile(user, name):
+        CustomerPresentationProfile.objects.get_or_create(
+            account=user, defaults={"full_name": name or account_payload(user)["full_name"][:60]},
+        )
+
+    @staticmethod
+    def _session_response(user):
         response = Response({"access": customer_session(user), "user": account_payload(user)})
         response["Cache-Control"] = "no-store"
         return response
+
+    @transaction.atomic
+    def _confirm_link(self, request):
+        if not request.is_secure():
+            raise PermissionDenied("Account linking requires HTTPS.")
+        try:
+            proof = signing.loads(request.data["link_challenge"], salt=LINK_SALT, max_age=300)
+            user = CustomUser.objects.select_for_update().get(pk=proof["account"], email__iexact=proof["email"])
+        except (signing.BadSignature, TypeError, ValueError, CustomUser.DoesNotExist) as exc:
+            raise PermissionDenied("Start Google sign-in again.") from exc
+        if not confirmed_google_identity(proof["subject"], proof["email"]):
+            raise PermissionDenied("Your Google identity could not be verified.")
+        try:
+            link_legacy_account(user, proof["subject"], request.data.get("existing_password"))
+        except IntegrityError as exc:
+            raise PermissionDenied("This identity could not be linked. Please retry.") from exc
+        if user.is_owner:
+            self._ensure_customer_profile(user, proof["name"])
+        return self._session_response(user)
 
     @staticmethod
     def _exchange_code(data):
@@ -213,7 +258,9 @@ class CustomerGoogleSessionView(APIView):
                 raise ValueError("Missing token")
         except (requests.RequestException, ValueError, KeyError) as exc:
             raise PermissionDenied("Google sign-in expired or could not be completed.") from exc
-        return SimpleNamespace(META={"HTTP_AUTHORIZATION": f"Bearer {token}"})
+        # DRF reads request.headers. Keep META for older DRF versions.
+        bearer = f"Bearer {token}"
+        return SimpleNamespace(headers={"authorization": bearer}, META={"HTTP_AUTHORIZATION": bearer})
 
 
 class CustomerGoogleStartView(APIView):
@@ -233,6 +280,7 @@ class CustomerGoogleStartView(APIView):
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         query = urlencode({
             "provider": "google", "redirect_to": redirect,
+            "prompt": "select_account",
             "code_challenge": challenge, "code_challenge_method": "s256",
         })
         response = Response({"url": f"{settings.SUPABASE_URL}/auth/v1/authorize?{query}", "verifier": verifier})

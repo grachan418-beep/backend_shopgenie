@@ -1,0 +1,82 @@
+name: Django and database security
+
+on:
+  push:
+    paths: ['shopgenie_unified/**', 'supabase/**', '.github/workflows/django-security.yml']
+  pull_request:
+    paths: ['shopgenie_unified/**', 'supabase/**', '.github/workflows/django-security.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: fixture-only-postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    defaults:
+      run:
+        working-directory: shopgenie_unified
+    env:
+      DATABASE_URL: postgresql://shopgenie_fixture:fixture-only-django@127.0.0.1:5432/shopgenie_security?sslmode=disable
+      DJANGO_SECRET_KEY: fixture-only-django-ci-do-not-use-in-any-deployment
+      AI_SERVICE_URL: http://127.0.0.1:1
+      DJANGO_DEBUG: 'true'
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: shopgenie_unified/requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Create disposable database and Supabase-style roles
+        env:
+          PGPASSWORD: fixture-only-postgres
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
+          CREATE ROLE anon;
+          CREATE ROLE authenticated;
+          CREATE ROLE service_role BYPASSRLS;
+          CREATE ROLE shopgenie_ai_local_ro;
+          CREATE ROLE shopgenie_fixture LOGIN CREATEDB PASSWORD 'fixture-only-django';
+          CREATE DATABASE shopgenie_security OWNER shopgenie_fixture;
+          SQL
+      - name: Run Django checks and tests
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          python manage.py test --noinput
+      - name: Exercise hardening and security checks
+        env:
+          PGPASSWORD: fixture-only-django
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -U shopgenie_fixture -d shopgenie_security <<'SQL'
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
+          SQL
+          python manage.py migrate --noinput
+          python manage.py createcachetable
+          psql -X -v ON_ERROR_STOP=1 -U shopgenie_fixture -d shopgenie_security <<'SQL'
+          GRANT SELECT ON shopgenie_products, shopgenie_shops, shopgenie_product_images TO shopgenie_ai_local_ro;
+          GRANT SELECT (email), UPDATE (is_superuser) ON shopgenie_users TO anon;
+          SQL
+          psql -X -v ON_ERROR_STOP=1 -U shopgenie_fixture -d shopgenie_security -f ../supabase/migrations/20261211000000_harden_shopgenie_data_api.sql
+          psql -X -v ON_ERROR_STOP=1 -U shopgenie_fixture -d shopgenie_security -f ../supabase/tests/assert_shopgenie_data_api_security.sql
+      - name: Verify direct role denials and Django access
+        env:
+          PGPASSWORD: fixture-only-postgres
+        run: psql -X -v ON_ERROR_STOP=1 -U postgres -d shopgenie_security -f ../supabase/tests/verify_shopgenie_data_api.sql
+

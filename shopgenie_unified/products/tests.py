@@ -34,6 +34,21 @@ class ProductApiTests(TestCase):
         }, format="json")
         self.assertEqual(res.status_code, 400)
 
+    def test_duplicates_are_shop_scoped_and_pack_sizes_remain_distinct(self):
+        data = {
+            "shop": self.shop.pk, "name": "Tea", "brand": "Brand", "size": "1 kg",
+            "selling_price": "8", "mrp": "10", "cost_price": "5",
+            "stock_quantity": 3, "barcode": "4006381333931",
+        }
+        self.assertEqual(self.client.post("/api/products/", data, format="json").status_code, 201)
+        for change in ({"barcode": "04006381333931"}, {"size": "1000 g", "barcode": ""}):
+            self.assertEqual(self.client.post("/api/products/", data | change, format="json").status_code, 400)
+        variant = data | {"size": "500g", "barcode": ""}
+        self.assertEqual(self.client.post("/api/products/", variant, format="json").status_code, 201)
+        self.client.force_authenticate(self.other_owner)
+        other = data | {"shop": self.other_shop.pk}
+        self.assertEqual(self.client.post("/api/products/", other, format="json").status_code, 201)
+
     def test_prices_separate(self):
         p = Product.objects.create(shop=self.shop, name="P", mrp=Decimal("10"), selling_price=Decimal("8"), cost_price=Decimal("5"), stock_quantity=Decimal("1"), status="PUBLISHED")
         self.assertEqual(p.mrp, Decimal("10"))

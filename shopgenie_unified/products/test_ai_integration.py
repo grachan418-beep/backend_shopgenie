@@ -6,7 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import Mock, patch
 from PIL import Image
-from requests import ConnectionError, Timeout
+from requests import ConnectionError, ConnectTimeout, Timeout
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
@@ -75,6 +75,7 @@ class AIIntegrationTests(TestCase):
 
     # Case 1: multipart create with valid photos -> product PUBLISHED and enroll called once;
     # status SYNCED when mock returns images_used 2
+    @override_settings(FILE_UPLOAD_MAX_MEMORY_SIZE=1)
     @patch("products.ai_sync.enroll_product")
     def test_multipart_create_success_syncs_ai(self, mock_enroll):
         mock_enroll.return_value = {"product_id": 1, "images_used": 2, "vectors_added": 4}
@@ -244,7 +245,7 @@ class AIIntegrationTests(TestCase):
 
     # Case 6: scan with shop_id of another owner's shop -> shop_product is null
     @patch("products.scan_views.scan_image")
-    def test_scan_shop_id_of_another_owner_shop_product_is_null(self, mock_scan):
+    def test_scan_rejects_another_owners_shop_before_calling_ai(self, mock_scan):
         # Authenticate as owner
         self.client.force_authenticate(user=self.owner)
 
@@ -269,7 +270,7 @@ class AIIntegrationTests(TestCase):
             "shops": [],
         }
 
-        # Passing other_shop.id which caller does NOT own
+        # A shop supplied by the client cannot override the authenticated shop.
         scan_file = make_test_image("camera.jpg")
         resp = self.client.post(
             "/api/products/scan/",
@@ -277,10 +278,10 @@ class AIIntegrationTests(TestCase):
             format="multipart",
         )
 
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertIsNone(resp.data.get("shop_product"))
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        mock_scan.assert_not_called()
 
-        # Now pass own shop.id -> shop_product should be found if it exists in own shop
+        # A returned product ID from another shop cannot fall back to a same-name match.
         own_product = Product.objects.create(
             shop=self.shop,
             name="Secret Brand Product",
@@ -292,6 +293,10 @@ class AIIntegrationTests(TestCase):
             status=Product.Status.PUBLISHED,
         )
 
+        foreign = self.client.post("/api/products/scan/", {"image": make_test_image()}, format="multipart")
+        self.assertFalse(foreign.data["found"])
+        self.assertIsNone(foreign.data["shop_product"])
+        mock_scan.return_value["product"]["id"] = str(own_product.pk)
         scan_file2 = make_test_image("camera2.jpg")
         resp2 = self.client.post(
             "/api/products/scan/",
@@ -299,6 +304,7 @@ class AIIntegrationTests(TestCase):
             format="multipart",
         )
         self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertEqual(mock_scan.call_args.kwargs["owner_shop_id"], self.shop.pk)
         shop_prod = resp2.data.get("shop_product")
         self.assertIsNotNone(shop_prod)
         self.assertEqual(shop_prod["id"], own_product.id)
@@ -307,13 +313,15 @@ class AIIntegrationTests(TestCase):
 
     @patch("products.scan_views.scan_image")
     def test_customer_scan_excludes_unpublished_shops_and_products(self, ai_scan):
-        self.client.force_authenticate(user=self.owner)
+        self.client.force_authenticate(user=CustomUser.objects.create_user(
+            username="customer_scan", email="customer_scan@example.test",
+        ))
         self.other_shop.status = Shop.Status.SUSPENDED
         self.other_shop.save(update_fields=["status"])
         def product(shop, product_status):
             return Product.objects.create(
                 shop=shop, name="Tea", mrp=10, selling_price=9, cost_price=7,
-                status=product_status,
+                status=product_status, stock_quantity=1,
             )
 
         live = product(self.shop, Product.Status.PUBLISHED)
@@ -321,6 +329,7 @@ class AIIntegrationTests(TestCase):
         suspended = product(self.other_shop, Product.Status.PUBLISHED)
         result = {
             "found": True,
+            "confidence": 0.9,
             "product": {"id": str(live.pk)},
             "all_matching_products": [{"id": str(live.pk)}, {"id": str(suspended.pk)}],
             "shops": [{"shop_id": self.shop.pk}, {"shop_id": self.other_shop.pk}],
@@ -331,8 +340,8 @@ class AIIntegrationTests(TestCase):
             "/api/products/scan/", {"image": make_test_image()}, format="multipart",
         )
         self.assertTrue(response.data["found"])
-        self.assertEqual(response.data["all_matching_products"], [{"id": str(live.pk)}])
-        self.assertEqual(response.data["shops"], [{"shop_id": self.shop.pk}])
+        self.assertEqual([row["id"] for row in response.data["all_matching_products"]], [str(live.pk)])
+        self.assertEqual([row["shop_id"] for row in response.data["shops"]], [self.shop.pk])
         self.assertEqual(response.data["suggestions"], [])
         self.assertNotIn("owner_shop_id", ai_scan.call_args.kwargs)
 
@@ -345,6 +354,12 @@ class AIIntegrationTests(TestCase):
 
 
 @override_settings(AI_INTERNAL_KEY="isolated-test-key", AI_SERVICE_URL="http://ai.example.test")
+@override_settings(CACHES={
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "owner-match-tests",
+    },
+})
 class OwnerMatchTests(TestCase):
     url = "/api/products/match/"
 
@@ -352,8 +367,8 @@ class OwnerMatchTests(TestCase):
     def setUpTestData(cls):
         cls.owner = cls.make_user("owner", CustomUser.Role.SHOP_OWNER)
         other_owner = cls.make_user("other", CustomUser.Role.SHOP_OWNER)
-        cls.shop = Shop.objects.create(owner=cls.owner, name="Authorized shop")
-        cls.other_shop = Shop.objects.create(owner=other_owner, name="Other shop")
+        cls.shop = Shop.objects.create(owner=cls.owner, name="Authorized shop", status=Shop.Status.PUBLISHED)
+        cls.other_shop = Shop.objects.create(owner=other_owner, name="Other shop", status=Shop.Status.PUBLISHED)
         cls.worker = cls.make_user(
             "worker", CustomUser.Role.SHOP_WORKER, assigned_shop=cls.shop,
             is_worker_active=True, can_confirm_bills=True,
@@ -377,6 +392,8 @@ class OwnerMatchTests(TestCase):
         )
 
     def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
         self.client = APIClient()
         self.image = make_test_image().read()
         self.payload = {
@@ -409,6 +426,7 @@ class OwnerMatchTests(TestCase):
         self.assertEqual(response.data["similarity"], 0.91)
         self.assertEqual(response.data["matched_product"], {
             "product_id": self.product.pk, "name": "Tea", "category": "General",
+            "brand": "", "size": "", "barcode": "", "shop_id": self.shop.pk,
             "selling_type": "KG", "cost_price": 7.0, "price_per_unit": 8.75,
             "quantity": 3.125, "unit": "KG",
         })
@@ -493,6 +511,19 @@ class OwnerMatchTests(TestCase):
         scan_image.assert_not_called()
 
     @patch("products.ai_client.requests.post")
+    def test_scan_retries_only_connection_timeout(self, post):
+        self.client.force_authenticate(self.owner)
+        response = Mock(status_code=200)
+        response.json.return_value = self.match(self.product)
+        post.side_effect = [ConnectTimeout(), response]
+        self.assertEqual(self.scan().status_code, 200)
+        self.assertEqual(post.call_count, 2)
+        post.reset_mock()
+        post.side_effect = Timeout()
+        self.assertEqual(self.scan().status_code, 503)
+        self.assertEqual(post.call_count, 1)
+
+    @patch("products.ai_client.requests.post")
     def test_timeout_http_error_bad_json_and_invalid_response_are_sanitized(self, post):
         self.client.force_authenticate(self.owner)
         for failure in (
@@ -541,7 +572,8 @@ class CustomerScanAuthenticationTests(TestCase):
                 username=name.split()[0], email=f"{name.split()[0]}@example.test",
                 role=CustomUser.Role.SHOP_OWNER, is_email_verified=True,
             )
-            shop = Shop.objects.create(owner=owner, name=name, status=shop_status)
+            shop = Shop.objects.create(owner=owner, name=name, status=shop_status,
+                                       latitude=12.97, longitude=77.59, show_location=True)
             cls.shops.append(shop)
             cls.products.append(Product.objects.create(
                 shop=shop, name="Tea", mrp=25, cost_price=12, selling_price=price,
@@ -582,14 +614,21 @@ class CustomerScanAuthenticationTests(TestCase):
             "product": dict(products[0]), "all_matching_products": [dict(p) for p in products],
             "shops": [dict(s) for s in shops], "suggestions": [dict(products[-1])],
         }
+        ai_scan.return_value["product"].update(cost_price=123, price=1000, image="http://internal/secret")
+        ai_scan.return_value["shops"][1].update(stock_quantity=500, price=1000)
         response = self.scan(access)
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data, {
-            "found": True, "has_stock_nearby": True, "confidence": .91,
-            "product": products[0],
-            "all_matching_products": [{"id": str(p.pk), "store_id": str(p.shop_id)} for p in active],
-            "shops": shops[:2], "suggestions": [], "shop_product": None,
-        })
+        self.assertTrue(response.data["found"])
+        self.assertTrue(response.data["has_stock_nearby"])
+        self.assertEqual(response.data["product"]["id"], str(active[1].pk))
+        self.assertEqual([row["product_id"] for row in response.data["shops"]], [p.pk for p in reversed(active)])
+        self.assertEqual([row["price"] for row in response.data["shops"]], [19, 21])
+        self.assertEqual([row["stock_quantity"] for row in response.data["shops"]], [8, 5])
+        self.assertNotIn("cost_price", response.data["product"])
+        self.assertNotIn("cost_price", response.data["all_matching_products"][1])
+        self.assertIsNone(response.data["all_matching_products"][1]["image"])
+        self.assertEqual(response.data["suggestions"], [])
+        self.assertIsNone(response.data["shop_product"])
         self.assertEqual(ai_scan.call_args.kwargs["latitude"], 12.97)
         self.assertEqual(ai_scan.call_args.kwargs["longitude"], 77.59)
         self.assertEqual(ai_scan.call_args.kwargs["radius_km"], 3)

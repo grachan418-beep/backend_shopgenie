@@ -1,4 +1,7 @@
 .env
+.env.local
+*.pem
+*.key
 .venv/
 __pycache__/
 *.pyc
@@ -6,3 +9,11 @@ db.sqlite3
 *.sqlite3
 media/
 staticfiles/
+*.zip
+*.jks
+*.p12
+*.keystore
+*.env.local
+*.backup
+production.env
+*.env

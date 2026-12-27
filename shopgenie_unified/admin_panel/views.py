@@ -147,9 +147,9 @@ class AdminDashboardView(APIView):
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT 1")
-        except OperationalError as exc:
+        except OperationalError:
             db_healthy = False
-            db_error = str(exc)
+            db_error = "Database unavailable."
 
         return Response({
             "shops": {
@@ -680,6 +680,9 @@ class AdminHealthView(APIView):
     permission_classes = [IsDeveloper]
 
     def get(self, request):
+        if request.query_params.get("scanner") == "1":
+            from products.ai_client import scanner_health
+            return Response({"scanner": scanner_health()}, headers={"Cache-Control": "no-store"})
         db_healthy = True
         db_error = None
         db_latency_ms = None
@@ -693,7 +696,7 @@ class AdminHealthView(APIView):
             db_healthy = False
             db_error = str(exc)
 
-        backend_base = os.getenv("BACKEND_PUBLIC_URL", "http://127.0.0.1:8000")
+        backend_base = os.getenv("BACKEND_PUBLIC_URL", request.build_absolute_uri("/")).rstrip("/")
         return Response({
             "database": {
                 "healthy": db_healthy,

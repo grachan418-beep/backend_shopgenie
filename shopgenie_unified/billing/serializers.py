@@ -1,9 +1,8 @@
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from django.utils import timezone
 from rest_framework import serializers
-from products.models import Product
-from .models import Invoice, InvoiceItem
+from .models import InvoiceItem
 
 
 class InvoiceItemSerializer(serializers.ModelSerializer):
@@ -15,18 +14,35 @@ class InvoiceItemSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "product_name", "unit_price", "line_total"]
 
 
+class InvoiceProductField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if isinstance(data, bool) or not str(data).isascii() or not str(data).isdigit():
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class InvoiceItemInput(serializers.Serializer):
+    product = InvoiceProductField(min_value=1, max_value=9223372036854775807)
+    quantity = serializers.CharField(max_length=32)
+
+    def validate_quantity(self, value):
+        field = serializers.DecimalField(max_digits=12, decimal_places=3, min_value=Decimal("0.001"))
+        field.run_validation(value)
+        # Keep the input precision for compatibility with previously issued retry signatures.
+        return value
+
+
 class InvoiceCreateSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=True)
     client_created_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
     items = serializers.ListField(
-        child=serializers.DictField(), allow_empty=False, required=True
+        child=InvoiceItemInput(), allow_empty=False, required=True
     )
 
     def to_internal_value(self, data):
-        mutable_data = data.copy() if hasattr(data, "copy") else dict(data)
-        if "client_created_at" in mutable_data and not mutable_data["client_created_at"]:
-            mutable_data["client_created_at"] = None
-        return super().to_internal_value(mutable_data)
+        if isinstance(data, dict) and data.get("client_created_at") == "":
+            data = {**data, "client_created_at": None}
+        return super().to_internal_value(data)
 
     def validate_client_created_at(self, value):
         if value is not None:
@@ -36,21 +52,7 @@ class InvoiceCreateSerializer(serializers.Serializer):
         return value
 
     def validate_items(self, value):
-        seen_products = set()
-        for item in value:
-            product_id = item.get("product")
-            quantity = item.get("quantity")
-            if product_id is None:
-                raise serializers.ValidationError("product is required for each item")
-            if quantity is None:
-                raise serializers.ValidationError("quantity is required for each item")
-            try:
-                quantity = Decimal(str(quantity))
-            except (InvalidOperation, ValueError, TypeError):
-                raise serializers.ValidationError({"quantity": "Invalid quantity"})
-            if quantity <= 0:
-                raise serializers.ValidationError({"quantity": "Quantity must be positive"})
-            if product_id in seen_products:
-                raise serializers.ValidationError({"items": "Duplicate product in invoice"})
-            seen_products.add(product_id)
+        ids = [item["product"] for item in value]
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError("Duplicate product in invoice.")
         return value

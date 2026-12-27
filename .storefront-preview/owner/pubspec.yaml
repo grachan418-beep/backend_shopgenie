@@ -1,0 +1,35 @@
+name: shopgenie_flutter
+description: ShopGenie AI Smart Store POS & Billing Frontend
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  geolocator: ^13.0.2
+  http: ^1.2.2
+  shared_preferences: ^2.3.3
+  intl: ^0.19.0
+  camera: ^0.12.1
+  image_picker: ^1.2.4
+  flutter_secure_storage: ^9.2.4
+  share_plus: ^10.1.4
+  webview_flutter: ^4.14.1
+  supabase_flutter: ^2.18.3
+  flutter_dotenv: ^6.0.1
+  flutter_map: 8.4.0
+  latlong2: 0.10.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - .env
+    - assets/images/shopgenie_symbol.png

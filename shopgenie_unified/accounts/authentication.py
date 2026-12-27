@@ -17,6 +17,37 @@ from .models import Profile, Shop
 ALLOWED_SUPABASE_ALGORITHMS = {"ES256", "RS256", "EdDSA", "HS256"}
 
 
+def can_link_legacy_account(user):
+    return (
+        user.is_active and not user.is_staff and not user.is_superuser
+        and user.role in (user.Role.CUSTOMER, user.Role.SHOP_OWNER)
+        and user.supabase_user_id is None and user.has_usable_password()
+        and not Profile.objects.filter(user=user).exists()
+    )
+
+
+def link_legacy_account(user, subject, password):
+    """Called under a row lock after verifying the Google subject and email."""
+    if not can_link_legacy_account(user):
+        raise PermissionDenied("Use your existing account sign-in method.")
+    if not isinstance(password, str) or len(password) > 1024 or not user.check_password(password):
+        raise PermissionDenied({
+            "detail": "Enter the correct password for your existing ShopGenie account.",
+            "code": "existing_owner_confirmation_required",
+        })
+    user.supabase_user_id = subject
+    user.is_email_verified = True
+    user.email_verification_required = False
+    user.verified_at = user.verified_at or timezone.now()
+    user.save(update_fields=["supabase_user_id", "is_email_verified", "email_verification_required", "verified_at"])
+    if user.is_owner:
+        Profile.objects.create(
+            user=user, supabase_user_id=subject,
+            full_name=" ".join(filter(None, (user.first_name, user.last_name))),
+            phone_number=user.phone_number,
+        )
+
+
 class SupabaseJWTAuthentication(BaseAuthentication):
     _jwks_client = None
 
@@ -27,8 +58,8 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         if len(authorization) != 2 or not settings.SUPABASE_URL:
             return None
 
-        token = authorization[1].decode("utf-8")
         try:
+            token = authorization[1].decode("ascii")
             unverified = jwt.decode(
                 token,
                 options={
@@ -37,7 +68,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                     "verify_exp": False,
                 },
             )
-        except PyJWTError:
+        except (PyJWTError, UnicodeDecodeError):
             return None
 
         issuer = f"{settings.SUPABASE_URL}/auth/v1"
@@ -72,6 +103,8 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         )
 
     def authenticate(self, request):
+        if not get_authorization_header(request).lower().startswith(b"bearer "):
+            return None
         identity = self.verified_identity(request)
         if identity is None:
             return None
@@ -79,13 +112,34 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         try:
             if self.is_google_identity(claims):
                 user = get_user_model().objects.filter(
-                    supabase_user_id=supabase_user_id, email__iexact=email,
-                    role=get_user_model().Role.SHOP_OWNER, is_active=True,
-                    is_email_verified=True, is_staff=False, is_superuser=False,
+                    supabase_user_id=supabase_user_id,
                 ).first()
                 if user is None:
+                    existing = get_user_model().objects.filter(email__iexact=email).first()
+                    if existing and existing.is_owner and can_link_legacy_account(existing):
+                        raise PermissionDenied({
+                            "detail": "Confirm your existing Owner password to link Google.",
+                            "code": "existing_owner_confirmation_required",
+                        })
                     raise PermissionDenied({
                         "detail": "Complete owner registration or use your existing sign-in method.",
+                        "code": "google_owner_registration_required",
+                    })
+                if (
+                    user.email.casefold() != email.casefold()
+                    or user.role not in (user.Role.CUSTOMER, user.Role.SHOP_OWNER)
+                    or not user.is_active
+                    or not user.is_email_verified
+                    or user.is_staff
+                    or user.is_superuser
+                ):
+                    raise PermissionDenied({
+                        "detail": "This Google account cannot access ShopGenie Owner.",
+                        "code": "google_owner_access_denied",
+                    })
+                if not user.is_owner:
+                    raise PermissionDenied({
+                        "detail": "Complete Owner registration to open a shop.",
                         "code": "google_owner_registration_required",
                     })
             else:
@@ -94,6 +148,15 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             raise AuthenticationFailed(
                 "The Supabase account conflicts with an existing profile."
             ) from error
+        # Pending shops may complete onboarding and check their status. Only a
+        # published shop can use the business APIs, including after suspension.
+        route = request.resolver_match.url_name if request.resolver_match else None
+        if route not in {"supabase-profile", "shop-my-shop", "shop-my-shop-resubmit"}:
+            if not Shop.objects.filter(owner=user, status=Shop.Status.PUBLISHED).exists():
+                raise PermissionDenied({
+                    "detail": "Your shop needs admin approval before using business features.",
+                    "code": "shop_approval_required",
+                })
         return user, claims
 
     def _decode_token(self, token, issuer):
@@ -147,24 +210,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                 .first()
             )
             if user is not None:
-                if user.supabase_user_id and user.supabase_user_id != supabase_user_id:
-                    raise AuthenticationFailed("This email belongs to another Supabase account.")
-                if user.role != User.Role.SHOP_OWNER:
-                    raise AuthenticationFailed("This email is not registered as a shop owner.")
-                user.supabase_user_id = supabase_user_id
-                user.email = email
-                user.is_email_verified = True
-                user.email_verification_required = False
-                user.verified_at = user.verified_at or timezone.now()
-                user.save(
-                    update_fields=[
-                        "supabase_user_id",
-                        "email",
-                        "is_email_verified",
-                        "email_verification_required",
-                        "verified_at",
-                    ]
-                )
+                raise AuthenticationFailed("Use verified Google sign-in and confirm your existing password.")
             else:
                 first_name, _, last_name = full_name.partition(" ")
                 user = User(
@@ -180,11 +226,9 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                 )
                 user.set_unusable_password()
                 user.save()
-        elif user.email.lower() != email:
-            user.email = email
-            user.save(update_fields=["email"])
-
-        if user.role != User.Role.SHOP_OWNER:
+        if (user.email.casefold() != email.casefold() or not user.is_active
+                or user.is_staff or user.is_superuser or not user.is_email_verified
+                or user.role != User.Role.SHOP_OWNER):
             raise AuthenticationFailed("This email is not registered as a shop owner.")
 
         profile, _ = Profile.objects.get_or_create(
@@ -200,7 +244,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         if profile.user_id != user.pk:
             raise AuthenticationFailed("This Supabase account is linked to another profile.")
 
-        if not hasattr(user, "owned_shop") and shop_name:
+        if not hasattr(user, "owned_shop") and shop_name and not user.has_usable_password():
             Shop.objects.create(
                 owner=user,
                 name=shop_name,
@@ -220,6 +264,8 @@ class WorkerJWTAuthentication(JWTAuthentication):
             token_version = validated_token.get("worker_code_version")
             if (
                 not user.is_worker_active
+                or not user.assigned_shop_id
+                or user.assigned_shop.status != Shop.Status.PUBLISHED
                 or token_version is None
                 or str(token_version) != str(user.worker_code_version)
             ):

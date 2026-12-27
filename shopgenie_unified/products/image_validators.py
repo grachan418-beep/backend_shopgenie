@@ -37,7 +37,7 @@ def validate_image_file(file, field_name="image"):
 
     try:
         file.seek(0)
-        img = Image.open(file)
+        img = Image.open(file, formats=tuple(ALLOWED_PIL_FORMATS))
         fmt = (img.format or "").upper()
         if fmt not in ALLOWED_PIL_FORMATS:
             raise serializers.ValidationError(

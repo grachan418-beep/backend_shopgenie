@@ -125,6 +125,73 @@ class SupabaseProfileAPITests(TestCase):
         self.assertFalse(Shop.objects.exists())
 
     @patch("accounts.views.SupabaseProfileView._google_email_confirmed", return_value=True)
+    def test_linked_customer_must_explicitly_register_as_owner(self, confirmed):
+        from customer_activity.authentication import customer_session
+        from customer_activity.models import CustomerPresentationProfile, FollowedShop
+
+        user = CustomUser.objects.create_user(
+            email="owner@example.com", username="customer", role=CustomUser.Role.CUSTOMER,
+            supabase_user_id=self.user_id, is_email_verified=True,
+            first_name="Customer", last_name="Name", phone_number="+919876543211",
+        )
+        customer = APIClient()
+        customer.credentials(HTTP_AUTHORIZATION=f"Customer {customer_session(user)}")
+        followed = Shop.objects.create(name="Followed", status=Shop.Status.PUBLISHED)
+        FollowedShop.objects.create(account=user, shop=followed)
+        response = self.client.get("/api/profile/", **self.google_headers())
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "google_owner_registration_required")
+        user.refresh_from_db()
+        self.assertEqual(user.role, CustomUser.Role.CUSTOMER)
+        self.assertFalse(Shop.objects.filter(owner=user).exists())
+        for expected in (201, 200):
+            response = self.client.post(
+                "/api/profile/", self.google_registration(), format="json", **self.google_headers(),
+            )
+            self.assertEqual(response.status_code, expected)
+        user.refresh_from_db()
+        self.assertEqual(user.role, CustomUser.Role.SHOP_OWNER)
+        self.assertEqual(user.owned_shop.status, Shop.Status.PENDING)
+        self.assertEqual(CustomUser.objects.count(), 1)
+        self.assertEqual(Shop.objects.filter(owner=user).count(), 1)
+        self.assertEqual(CustomerPresentationProfile.objects.get(account=user).phone_number, "+919876543211")
+        self.assertEqual(customer.get("/api/customer/session/").json()["full_name"], "Customer Name")
+        self.assertEqual(len(customer.get("/api/customer/followed-shops/").json()), 1)
+        self.assertEqual(self.client.get("/api/billing/", **self.google_headers()).status_code, 403)
+        self.assertEqual(self.client.get("/api/shops/my_shop/", **self.google_headers()).status_code, 200)
+        self.assertEqual(customer.get("/api/shops/my_shop/").status_code, 401)
+        user.owned_shop.status = Shop.Status.PUBLISHED
+        user.owned_shop.save()
+        self.assertEqual(self.client.get("/api/billing/", **self.google_headers()).status_code, 200)
+        self.assertEqual(self.client.get("/api/customer/session/", **self.google_headers()).status_code, 401)
+
+    def test_supabase_password_token_cannot_claim_existing_owner_by_email(self):
+        owner = CustomUser.objects.create_user(
+            email="owner@example.com", username="legacy", role=CustomUser.Role.SHOP_OWNER,
+            password="Fixture-password-123",
+        )
+        response = self.client.get("/api/profile/", HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        self.assertEqual(response.status_code, 401)
+        owner.refresh_from_db()
+        self.assertIsNone(owner.supabase_user_id)
+        self.assertFalse(Profile.objects.exists())
+
+    @patch("accounts.views.SupabaseProfileView._google_email_confirmed", return_value=True)
+    def test_google_registration_rejects_normalized_duplicate_owner_phone(self, confirmed):
+        CustomUser.objects.create_user(
+            email="existing@example.com", username="existing", role=CustomUser.Role.SHOP_OWNER,
+            phone_number="+919876543210",
+        )
+        response = self.client.post(
+            "/api/profile/", self.google_registration(), format="json", **self.google_headers()
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("already registered", response.data["phone_number"][0])
+        self.assertFalse(CustomUser.objects.filter(supabase_user_id=self.user_id).exists())
+        self.assertFalse(Profile.objects.exists())
+        self.assertFalse(Shop.objects.exists())
+
+    @patch("accounts.views.SupabaseProfileView._google_email_confirmed", return_value=True)
     def test_google_registration_is_explicit_pending_and_retry_safe(self, confirmed):
         headers = self.google_headers()
         data = self.google_registration(role="DEVELOPER", shop_status="PUBLISHED")
@@ -189,6 +256,8 @@ class SupabaseProfileAPITests(TestCase):
             phone_number="+919876543211",
         )
         shop = Shop.objects.create(owner=owner, name="Existing Shop", status=Shop.Status.PUBLISHED)
+        check = self.client.get("/api/profile/", **self.google_headers())
+        self.assertEqual(check.data["code"], "existing_owner_confirmation_required")
         for password in (None, "incorrect"):
             response = self.client.post(
                 "/api/profile/", self.google_registration(existing_password=password),
@@ -203,7 +272,7 @@ class SupabaseProfileAPITests(TestCase):
 
         for _ in range(2):
             response = self.client.post(
-                "/api/profile/", self.google_registration(existing_password="Fixture-password-123"),
+                "/api/profile/", {"existing_password": "Fixture-password-123"},
                 format="json", **self.google_headers(),
             )
             self.assertEqual(response.status_code, 200, response.data)

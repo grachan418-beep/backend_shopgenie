@@ -1,10 +1,6 @@
-import logging
 from typing import Any, Dict, Optional
 import requests
 from django.conf import settings
-
-logger = logging.getLogger(__name__)
-
 
 class AIServiceError(Exception):
     """Raised when communication with the AI scanning service fails."""
@@ -24,50 +20,67 @@ def _get_headers() -> Dict[str, str]:
     return headers
 
 
+def scanner_health():
+    """Only return the fields used by the authenticated developer console."""
+    try:
+        response = requests.get(f"{settings.AI_SERVICE_URL}/health", timeout=(2, 3),
+                                allow_redirects=False, headers=_get_headers())
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        models = data["models_loaded"]
+        if data.get("service") != "ShopGenie AI Scanning Service":
+            return None
+        return {
+            "status": "healthy" if data["status"] == "healthy" else "degraded",
+            "models_loaded": {key: models.get(key) is True for key in ("detector", "embedder", "ocr")},
+            "index_vectors": int(data["index_vectors"]),
+            "products_indexed": int(data["products_indexed"]),
+        }
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def enroll_product(product_id: int) -> Optional[Dict[str, Any]]:
     """Calls POST {AI_SERVICE_URL}/enroll/{product_id}."""
-    base_url = getattr(settings, "AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
+    base_url = settings.AI_SERVICE_URL
     timeout = getattr(settings, "AI_TIMEOUT_SECONDS", 30)
     url = f"{base_url}/enroll/{product_id}"
 
     try:
-        response = requests.post(url, headers=_get_headers(), timeout=timeout)
-        if response.status_code >= 400:
+        response = requests.post(url, headers=_get_headers(), timeout=(min(3, timeout), timeout), allow_redirects=False)
+        if not 200 <= response.status_code < 300:
             raise AIServiceError(
-                f"AI service error during enroll: {response.text}",
+                "AI service error during enrollment.",
                 status_code=response.status_code,
-                response_data=response.text,
             )
         try:
             return response.json()
-        except Exception:
-            return {"status": "ok", "raw": response.text}
+        except ValueError:
+            raise AIServiceError("Invalid enrollment response.") from None
     except requests.exceptions.RequestException as exc:
-        logger.error(f"Failed to connect to AI service for enroll_product({product_id}): {exc}")
-        raise AIServiceError(f"AI service connection failed: {exc}") from exc
+        raise AIServiceError("AI enrollment connection failed.") from exc
 
 
 def delete_product(product_id: int) -> Optional[Dict[str, Any]]:
     """Calls DELETE {AI_SERVICE_URL}/index/{product_id}."""
-    base_url = getattr(settings, "AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
+    base_url = settings.AI_SERVICE_URL
     timeout = getattr(settings, "AI_TIMEOUT_SECONDS", 30)
     url = f"{base_url}/index/{product_id}"
 
     try:
-        response = requests.delete(url, headers=_get_headers(), timeout=timeout)
-        if response.status_code >= 400:
+        response = requests.delete(url, headers=_get_headers(), timeout=(min(3, timeout), timeout), allow_redirects=False)
+        if not 200 <= response.status_code < 300:
             raise AIServiceError(
-                f"AI service error during delete: {response.text}",
+                "AI service error during removal.",
                 status_code=response.status_code,
-                response_data=response.text,
             )
         try:
             return response.json()
-        except Exception:
-            return {"status": "ok", "raw": response.text}
+        except ValueError:
+            raise AIServiceError("Invalid removal response.") from None
     except requests.exceptions.RequestException as exc:
-        logger.error(f"Failed to connect to AI service for delete_product({product_id}): {exc}")
-        raise AIServiceError(f"AI service connection failed: {exc}") from exc
+        raise AIServiceError("AI removal connection failed.") from exc
 
 
 def scan_image(
@@ -79,9 +92,10 @@ def scan_image(
     radius_km: float = 5.0,
     *,
     owner_shop_id: Optional[int] = None,
+    customer_shop_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Calls POST {AI_SERVICE_URL}/scan multipart."""
-    base_url = getattr(settings, "AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
+    base_url = settings.AI_SERVICE_URL
     timeout = getattr(settings, "AI_TIMEOUT_SECONDS", 30)
     url = f"{base_url}/scan"
 
@@ -97,38 +111,34 @@ def scan_image(
         data["longitude"] = longitude
 
     headers = _get_headers()
-    request_options = {}
+    if not headers.get("X-Internal-Key"):
+        raise AIServiceError("Product scanning authentication is unavailable.")
+    if customer_shop_id is not None:
+        if owner_shop_id is not None:
+            raise AIServiceError("Invalid scan scope.")
+        data["customer_shop_id"] = customer_shop_id
+    request_options = {"allow_redirects": False}
     if owner_shop_id is not None:
-        if not headers.get("X-Internal-Key"):
-            raise AIServiceError("Owner scanning authentication is unavailable.")
         data.update(scope="owner", shop_id=owner_shop_id)
-        request_options["allow_redirects"] = False
 
     try:
-        response = requests.post(
-            url, headers=headers, files=files, data=data, timeout=timeout, **request_options
-        )
-        if owner_shop_id is not None:
-            if response.status_code != 200:
-                raise AIServiceError("Owner scanning service returned an error.", response.status_code)
-            result = response.json()
-            if not isinstance(result, dict):
-                raise AIServiceError("Invalid owner scanning response.")
-            return result
-        if response.status_code >= 400:
-            raise AIServiceError(
-                f"AI service error during scan: {response.text}",
-                status_code=response.status_code,
-                response_data=response.text,
-            )
-        return response.json()
-    except requests.exceptions.RequestException as exc:
-        if owner_shop_id is not None:
-            raise AIServiceError("Owner scanning service request failed.") from None
-        logger.error(f"Failed to connect to AI service for scan_image: {exc}")
-        raise AIServiceError(f"AI service connection failed: {exc}") from exc
-    except ValueError:
-        if owner_shop_id is not None:
-            raise AIServiceError("Invalid owner scanning response.") from None
-        raise
+        # Retry only a connection timeout before the read-only scan is sent.
+        for attempt in range(2):
+            try:
+                response = requests.post(
+                    url, headers=headers, files=files, data=data,
+                    timeout=(min(timeout, 3), timeout), **request_options
+                )
+                break
+            except requests.ConnectTimeout:
+                if attempt:
+                    raise
+        if response.status_code != 200:
+            raise AIServiceError("Product scanning service returned an error.", response.status_code)
+        result = response.json()
+        if not isinstance(result, dict) or type(result.get("found")) is not bool:
+            raise AIServiceError("Invalid product scanning response.")
+        return result
+    except (requests.exceptions.RequestException, ValueError):
+        raise AIServiceError("Product scanning service request failed.") from None
 

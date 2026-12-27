@@ -35,6 +35,49 @@ def make_product(shop, name, stock, price="8.00", status="PUBLISHED"):
 
 
 class BillingEndpointTests(TestCase):
+    def test_inventory_rejects_stale_correction_and_history_edits(self):
+        client = self._auth(self.owner)
+        data = {"product": self.p1.pk, "delta": "2", "expected_stock": "10"}
+        response = client.post("/api/inventory/", data, format="json")
+        self.assertEqual(response.status_code, 201)
+        path = f"/api/inventory/{response.data['id']}/"
+        self.assertEqual(client.patch(path, {"delta": "4"}, format="json").status_code, 405)
+        self.assertEqual(client.delete(path).status_code, 405)
+        self.assertEqual(client.post("/api/inventory/", data, format="json").status_code, 409)
+        self.p1.refresh_from_db()
+        self.assertEqual(self.p1.stock_quantity, 12)
+        self.assertEqual(StockAdjustment.objects.count(), 1)
+
+    def test_invalid_invoice_inputs_cannot_change_stock(self):
+        client = self._auth(self.owner)
+        for quantity in ("NaN", "Infinity", "0.0001", "0.5"):
+            response = client.post("/api/invoices/", {
+                "idempotency_key": "invalid",
+                "items": [{"product": self.p1.pk, "quantity": quantity}],
+            }, format="json")
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(Invoice.objects.exists())
+        self.p1.refresh_from_db()
+        self.assertEqual(self.p1.stock_quantity, 10)
+
+    def test_weighted_line_totals_match_invoice(self):
+        self.p1.unit = self.p2.unit = Product.Unit.KG
+        self.p1.save()
+        self.p2.save()
+        response = self._auth(self.owner).post("/api/billing/invoices/", {
+            "idempotency_key": "weights",
+            "items": [{"product_id": p.pk, "quantity": "0.001"} for p in (self.p1, self.p2)],
+        }, format="json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["total_amount"], "0.01")
+        self.assertEqual([item["line_total"] for item in response.data["items"]], ["0.01", "0.00"])
+
+    def test_reading_invoice_requires_view_permission(self):
+        invoice = Invoice.objects.create(shop=self.shop, idempotency_key="permission")
+        self.worker.can_view_invoices = False
+        self.worker.save()
+        self.assertEqual(self._auth(self.worker).get(f"/api/invoices/{invoice.id}/").status_code, 403)
+
     def setUp(self):
         self.owner, self.shop = make_owner("o@x.com", "owner", "S1")
         self.p1 = make_product(self.shop, "Apple", Decimal("10"), "8.00")

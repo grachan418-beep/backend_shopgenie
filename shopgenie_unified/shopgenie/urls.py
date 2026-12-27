@@ -1,11 +1,7 @@
-import posixpath
-
-from django.conf import settings
-from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path, include
-from django.http import Http404, JsonResponse
-from django.views.static import serve
+from django.http import JsonResponse
+from .media_views import public_media, scanner_reference
 from accounts.views import SupabaseProfileView
 
 
@@ -21,6 +17,8 @@ def api_root(request):
 
 
 urlpatterns = [
+    path("media/<path:path>", public_media, name="catalog-media"),
+    path("api/internal/references/<int:product_id>/<str:filename>", scanner_reference),
     path("admin/", admin.site.urls),
     path("api/", api_root, name="api-root"),
     path("api/profile/", SupabaseProfileView.as_view(), name="supabase-profile"),
@@ -39,12 +37,3 @@ urlpatterns = [
     path("api/", include("admin_panel.urls")),
 ]
 
-def serve_public_media(request, path, **kwargs):
-    parts = posixpath.normpath(path.replace("\\", "/")).lstrip("/").split("/")
-    if len(parts) >= 3 and parts[0].lower() == "products" and parts[2].upper() == "AI":
-        raise Http404
-    return serve(request, path, **kwargs)
-
-
-if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, view=serve_public_media, document_root=settings.MEDIA_ROOT)

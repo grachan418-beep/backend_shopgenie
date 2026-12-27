@@ -1,0 +1,5 @@
+# Maintained blocklist of disposable mailbox domains.
+10minutemail.com
+mailinator.com
+tempmail.com
+yopmail.com

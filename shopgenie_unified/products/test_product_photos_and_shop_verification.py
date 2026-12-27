@@ -26,11 +26,13 @@ class ShopVerificationAndProductPhotosTests(TestCase):
         import tempfile, shutil
         from django.conf import settings
         cls._temp_media = tempfile.mkdtemp()
-        settings.MEDIA_ROOT = cls._temp_media
+        cls._media_override = override_settings(MEDIA_ROOT=cls._temp_media)
+        cls._media_override.enable()
 
     @classmethod
     def tearDownClass(cls):
         import shutil
+        cls._media_override.disable()
         shutil.rmtree(cls._temp_media, ignore_errors=True)
         super().tearDownClass()
     def setUp(self):
@@ -240,6 +242,106 @@ class ShopVerificationAndProductPhotosTests(TestCase):
         self.assertEqual(res.data["ai_image_count"], 2)
         self.assertEqual(res.data["images_missing"], False)
 
+    @override_settings(AI_INTERNAL_KEY="fixture-only-key")
+    def test_media_visibility_and_reference_access(self):
+        product = Product.objects.create(
+            shop=self.shop_b, name="Tea", mrp=10, cost_price=4, selling_price=8, status="PUBLISHED",
+        )
+        display = ProductImage.objects.create(product=product, kind="DISPLAY", image=make_test_image())
+        ref = ProductImage.objects.create(product=product, kind="AI", image=make_test_image())
+        self.assertEqual(self.client.get(display.image.url).status_code, 200)
+        self.assertEqual(self.client.get(ref.image.url).status_code, 404)
+        path = f"/api/internal/references/{product.pk}/{ref.image.name.split('/')[-1]}"
+        self.assertEqual(self.client.get(path).status_code, 404)
+        headers = {"HTTP_X_INTERNAL_KEY": "fixture-only-key"}
+        self.assertEqual(self.client.get(path, **headers).status_code, 200)
+        self.assertEqual(self.client.get(path.replace(f"/{product.pk}/", "/99999/"), **headers).status_code, 404)
+        product.status = "ARCHIVED"
+        product.save()
+        self.assertEqual(self.client.get(path, **headers).status_code, 404)
+        self.assertEqual(self.client.get(display.image.url).status_code, 404)
+
+    @override_settings(AI_INTERNAL_KEY="fixture-only-key",
+                       SUPABASE_URL="https://storage.example.test",
+                       SUPABASE_MEDIA_BUCKET="catalog", SUPABASE_STORAGE_KEY="sb_secret_fixture")
+    @patch("products.views.sync_product_to_ai")
+    @patch("shopgenie.storage.requests.request")
+    def test_private_images_through_authorized_endpoints(self, request, sync):
+        from requests import Response
+        from shopgenie.storage import PrivateMediaStorage
+
+        objects = {}
+
+        def store(method, url, **kwargs):
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertEqual(kwargs["headers"]["apikey"], "sb_secret_fixture")
+            response = Response()
+            response.status_code = 200
+            response._content = b""
+            response._content_consumed = True
+            if method == "DELETE":
+                objects.pop(kwargs["json"]["prefixes"][0])
+                return response
+            name = url.split("/catalog/")[-1]
+            if method == "POST":
+                self.assertNotIn(name, objects)
+                objects[name] = kwargs["data"]
+            elif method == "GET":
+                response._content = objects[name]
+            elif name not in objects:
+                response.status_code = 404
+            return response
+
+        request.side_effect = store
+        product = Product.objects.create(
+            shop=self.shop_b, name="Tea", mrp=10, cost_price=4, selling_price=8, status="PUBLISHED",
+        )
+        path = f"/api/products/{product.pk}/images/"
+        field = ProductImage._meta.get_field("image")
+        with patch.object(field, "storage", PrivateMediaStorage()):
+            for user in (self.owner_a, self.customer):
+                self.client.force_authenticate(user=user)
+                denied = self.client.post(path, {"display_image": make_test_image()}, format="multipart")
+                self.assertEqual(denied.status_code, 403)
+            self.assertFalse(objects)
+            self.client.force_authenticate(user=self.owner_b)
+            upload = self.client.post(path, {
+                "display_image": make_test_image(),
+                "ai_images": [make_test_image(f"{c}.jpg", color=c) for c in ("red", "green", "blue")],
+            }, format="multipart")
+            self.assertIn(upload.status_code, (200, 201), upload.data)
+            self.assertEqual(len(objects), 4)
+            display = product.images.get(kind="DISPLAY").image
+            ref = product.images.filter(kind="AI").first()
+            source = ref.image.name
+            internal = f"/api/internal/references/{product.pk}/{source.split('/')[-1]}"
+            self.client.force_authenticate(user=self.customer)
+            self.assertEqual(b"".join(self.client.get(display.url).streaming_content), objects[display.name])
+            from customer_legacy_compat import _product_payload
+            from django.test import RequestFactory
+            public = RequestFactory().get("/", secure=True, HTTP_HOST="testserver")
+            product.image_url = "http://127.0.0.1:8000/old.jpg"
+            self.assertEqual(_product_payload(product, public)["imageUrls"],
+                             ["https://testserver" + display.url])
+            self.assertEqual(self.client.get(ref.image.url).status_code, 404)
+            self.assertEqual(self.client.get(internal).status_code, 404)
+            response = self.client.get(internal, HTTP_X_INTERNAL_KEY="fixture-only-key")
+            self.assertEqual(b"".join(response.streaming_content), objects[source])
+            for user in (self.customer, self.owner_a):
+                self.client.force_authenticate(user=user)
+                self.assertEqual(self.client.get(f"{path}{ref.pk}/?signed=1").status_code, 403)
+                self.assertEqual(self.client.delete(f"{path}{ref.pk}/").status_code, 403)
+            self.client.force_authenticate(user=self.owner_b)
+            with patch.object(field.storage, "signed_url", return_value="https://storage.example.test/image") as sign:
+                signed = self.client.get(f"{path}{ref.pk}/?signed=1")
+                self.assertEqual(signed.status_code, 200)
+                self.assertEqual(signed["Cache-Control"], "private, no-store")
+                sign.assert_called_once_with(source)
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.client.delete(f"{path}{ref.pk}/").status_code, 200)
+            self.assertNotIn(source, objects)
+            self.assertEqual(len(objects), 3)
+
     def test_multipart_create_missing_display_image(self):
         self.client.force_authenticate(user=self.owner_b)
         ai1 = make_test_image("ai1.jpg", 300, 300)
@@ -432,7 +534,7 @@ class ShopVerificationAndProductPhotosTests(TestCase):
         preview = self.client.get(f"{path}{original.id}/")
         self.assertEqual(preview.status_code, 200)
         self.assertEqual(preview["Cache-Control"], "private, no-store")
-        preview.close()
+        self.assertTrue(b"".join(preview.streaming_content))
 
         self.client.force_authenticate(user=self.owner_a)
         self.assertEqual(self.client.get(path).status_code, 403)

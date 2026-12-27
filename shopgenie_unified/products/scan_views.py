@@ -2,16 +2,23 @@ import base64
 import binascii
 import io
 import logging
+import math
+from django.db.models import Prefetch
+from django.conf import settings
+from django.utils import timezone
+from customer_activity.authentication import CustomerSessionAuthentication
+from shops.models import Offer
 from PIL import Image
 from rest_framework.views import APIView
-from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 from rest_framework.response import Response
 from rest_framework import permissions, status
 from rest_framework.exceptions import APIException, ParseError, PermissionDenied
-from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.parsers import BaseParser, MultiPartParser, FormParser, JSONParser
 
 from accounts.models import Shop
 from .models import Product, ProductImage
+from .identity import identity
 from .ai_client import scan_image, AIServiceError
 
 logger = logging.getLogger(__name__)
@@ -42,18 +49,26 @@ class OwnerScanPayloadTooLarge(APIException):
     default_detail = "The scan payload or image is too large."
 
 
-class OwnerScanJSONParser(JSONParser):
+class OwnerScanJSONParser(BaseParser):
+    # Bound the scan before DRF buffers the default JSON request body.
+    media_type = "application/json"
+
     def parse(self, stream, media_type=None, parser_context=None):
         body = stream.read(MAX_OWNER_REQUEST_BYTES + 1)
         if len(body) > MAX_OWNER_REQUEST_BYTES:
             raise OwnerScanPayloadTooLarge
         try:
-            return super().parse(io.BytesIO(body), media_type, parser_context)
+            return JSONParser().parse(io.BytesIO(body), media_type, parser_context)
         except ParseError:
             raise ParseError("Invalid scan JSON.") from None
 
 
+class ProductScanThrottle(UserRateThrottle):
+    scope = "product_scan"
+
+
 class OwnerProductMatchView(APIView):
+    throttle_classes = [ProductScanThrottle]
     permission_classes = [permissions.IsAuthenticated]
     parser_classes = [OwnerScanJSONParser]
 
@@ -62,7 +77,7 @@ class OwnerProductMatchView(APIView):
         if not user.is_active or not (user.is_owner or (user.is_worker and user.can_confirm_bills)):
             raise PermissionDenied("You are not authorized to scan for billing.")
         shop = user.effective_shop
-        if shop is None:
+        if shop is None or shop.status != Shop.Status.PUBLISHED:
             raise PermissionDenied("You are not authorized to scan for billing.")
 
         data = request.data
@@ -120,7 +135,7 @@ class OwnerProductMatchView(APIView):
                 product_id = _catalog_id(candidate.get("id"))
                 store_id = candidate.get("store_id")
                 if (
-                    product_id is not None and confidence >= threshold
+                    product_id is not None and confidence >= max(threshold, settings.AI_MIN_CONFIDENCE)
                     and (store_id in (None, "") or _catalog_id(store_id) == shop.pk)
                 ):
                     product = Product.objects.filter(
@@ -138,7 +153,7 @@ class OwnerProductMatchView(APIView):
                 "match_type": "UNKNOWN",
                 "matched_product": None,
                 "candidates": [],
-                "message": "No matching product. Select a product manually.",
+                "message": _guidance(result, "No matching product. Select a product manually."),
             })
 
         return Response({
@@ -147,6 +162,10 @@ class OwnerProductMatchView(APIView):
                 "product_id": product.pk,
                 "name": product.name,
                 "category": product.category,
+                "brand": product.brand,
+                "size": product.size,
+                "barcode": product.barcode,
+                "shop_id": shop.pk,
                 "selling_type": "KG" if product.unit == Product.Unit.KG else "UNIT",
                 "cost_price": float(product.cost_price),
                 "price_per_unit": float(product.selling_price),
@@ -159,7 +178,9 @@ class OwnerProductMatchView(APIView):
 
 
 class ProductScanView(APIView):
+    throttle_classes = [ProductScanThrottle]
     permission_classes = [permissions.IsAuthenticated]
+    authentication_classes = [*APIView.authentication_classes, CustomerSessionAuthentication]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request, *args, **kwargs):
@@ -178,11 +199,15 @@ class ProductScanView(APIView):
                     image_file.seek(0)
                     with Image.open(image_file) as img:
                         fmt = (img.format or "").upper()
-                        if fmt not in SUPPORTED_SCAN_FORMATS:
+                        if img.width * img.height > MAX_OWNER_IMAGE_PIXELS or getattr(img, "is_animated", False):
+                            errors["image"] = ["Choose one photo under 20 megapixels."]
+                        elif fmt not in SUPPORTED_SCAN_FORMATS:
                             errors["image"] = [f"Unsupported image format: '{fmt}'. Allowed: JPG, PNG, WEBP."]
+                        else:
+                            img.load()
                     image_file.seek(0)
-                except Exception as exc:
-                    errors["image"] = [f"Corrupt or unreadable image: {exc}"]
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                    errors["image"] = ["Corrupt or unreadable image."]
 
         # 2. Validate latitude & longitude
         lat_val = request.data.get("latitude")
@@ -211,175 +236,201 @@ class ProductScanView(APIView):
         if radius_val is not None and str(radius_val).strip() != "":
             try:
                 radius_km = float(radius_val)
-                if radius_km <= 0 or radius_km > 50:
+                if not 0 < radius_km <= 50:
                     errors["radius_km"] = ["Radius must be between 0 and 50 km."]
             except (ValueError, TypeError):
                 errors["radius_km"] = ["Radius must be a valid number."]
 
+        if (lat is None) != (lng is None):
+            errors["location"] = ["Provide both latitude and longitude."]
         if errors:
             return Response(errors, status=status.HTTP_400_BAD_REQUEST)
 
-        # 4. Call AI scanning service
+        user = request.user
+        owner_scope = getattr(user, "is_owner", False) or getattr(user, "is_worker", False)
+        shop_id = None
+        selected = request.data.get("shop_id")
+        public_filter = request.data.get("customer_shop_id")
+        if owner_scope:
+            shop = user.effective_shop
+            if (not user.is_active or shop is None or shop.status != Shop.Status.PUBLISHED
+                    or (user.is_worker and not user.can_view_products)
+                    or (selected is not None and _catalog_id(selected) != shop.pk)
+                    or public_filter is not None):
+                raise PermissionDenied("Scanning is restricted to your authorized shop.")
+            shop_id = shop.pk
+        elif selected is not None or "scope" in request.data:
+            raise PermissionDenied("Use a public shop filter for a Customer scan.")
+        if public_filter is not None and _catalog_id(public_filter) is None:
+            return Response({"customer_shop_id": ["Select a valid shop."]}, status=400)
+
         image_file.seek(0)
-        image_bytes = image_file.read()
-        filename = getattr(image_file, "name", "scan.jpg")
-        content_type = getattr(image_file, "content_type", "image/jpeg") or "image/jpeg"
-
+        scope = {}
+        if owner_scope:
+            scope["owner_shop_id"] = shop_id
+        elif public_filter is not None:
+            scope["customer_shop_id"] = _catalog_id(public_filter)
         try:
-            ai_result = scan_image(
-                image_bytes=image_bytes,
-                filename=filename,
-                content_type=content_type,
-                latitude=lat,
-                longitude=lng,
-                radius_km=radius_km,
+            result = scan_image(
+                image_bytes=image_file.read(), filename="scan.jpg", content_type="image/jpeg",
+                latitude=None if owner_scope else lat, longitude=None if owner_scope else lng,
+                radius_km=radius_km, **scope,
             )
-        except AIServiceError as exc:
-            logger.error(f"AIServiceError during scan: {exc}")
-            return Response(
-                {"detail": "Product scanning is temporarily unavailable."},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+            return Response(self._catalog_response(request, result, shop_id, _catalog_id(public_filter), lat, lng, radius_km))
+        except AIServiceError:
+            logger.warning("Product scan failed.")
+            return Response({"detail": "Product scanning is temporarily unavailable."}, status=503)
 
-        # Keep the AI candidate for the separately authorized shop lookup.
-        matched_prod = ai_result.get("product")
-        all_matching = ai_result.get("all_matching_products") or []
-        suggestions = ai_result.get("suggestions") or []
-        shops = ai_result.get("shops") or []
-        product_ids = {
-            product_id
-            for item in [matched_prod, *all_matching, *suggestions]
-            if isinstance(item, dict)
-            if (product_id := _catalog_id(item.get("id"))) is not None
-        }
-        public_product_shops = dict(
-            Product.objects.filter(
-                pk__in=product_ids,
-                status=Product.Status.PUBLISHED,
-                shop__status=Shop.Status.PUBLISHED,
-            ).values_list("pk", "shop_id")
-        )
+    @staticmethod
+    def _catalog_response(request, result, owner_id, selected_id, lat, lng, radius):
+        """Use the scanner only as an identity hint. Re-read every listing and offer."""
+        if not isinstance(result, dict) or type(result.get("found")) is not bool:
+            raise AIServiceError("Invalid scan response.")
+        confidence = result.get("confidence", 0)
+        if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+            raise AIServiceError("Invalid confidence.")
+        primary = result.get("product")
+        suggestions = result.get("suggestions", [])
+        matches = result.get("all_matching_products", [])
+        if not isinstance(suggestions, list) or not isinstance(matches, list):
+            raise AIServiceError("Invalid scan candidates.")
+        hints = [primary, *matches, *suggestions[:3]]
+        ids = {_catalog_id(item.get("id")) for item in hints if isinstance(item, dict)}
+        listings = Product.objects.filter(
+            pk__in=ids, status=Product.Status.PUBLISHED, shop__status=Shop.Status.PUBLISHED,
+        ).select_related("shop").prefetch_related(Prefetch(
+            "images", queryset=ProductImage.objects.filter(kind=ProductImage.Kind.DISPLAY),
+            to_attr="scan_display_photos",
+        ))
+        if owner_id or selected_id:
+            listings = listings.filter(shop_id=owner_id or selected_id)
+        products = {product.pk: product for product in listings}
 
-        def is_public(item):
+        def resolve(item):
             if not isinstance(item, dict):
-                return False
-            shop_id = public_product_shops.get(_catalog_id(item.get("id")))
-            store_id = item.get("store_id")
-            return shop_id is not None and (
-                store_id in (None, "") or _catalog_id(store_id) == shop_id
-            )
+                return None
+            product = products.get(_catalog_id(item.get("id")))
+            if product and item.get("store_id") not in (None, ""):
+                if _catalog_id(item["store_id"]) != product.shop_id:
+                    return None
+            return product
 
-        if "suggestions" in ai_result:
-            ai_result["suggestions"] = [item for item in suggestions if is_public(item)]
-
-        if (matched_prod is not None or ai_result.get("found")) and not is_public(matched_prod):
-            ai_result.update(
-                found=False,
-                has_stock_nearby=False,
-                confidence=0.0,
-                product=None,
-                shops=[],
-                all_matching_products=[],
-                message="No matching product found.",
-            )
-        else:
-            public_matches = [item for item in all_matching if is_public(item)]
-            public_shop_ids = {
-                public_product_shops[_catalog_id(item["id"])] for item in public_matches
+        response = {
+            "found": False, "has_stock_nearby": False, "product": None, "shops": [],
+            "all_matching_products": [], "suggestions": [], "shop_product": None,
+            "confidence": 0.0, "message": "No matching product found. Scan one clear label or barcode.",
+        }
+        if not result["found"]:
+            response["message"] = _guidance(result, response["message"])
+            for item in suggestions[:3]:
+                product = resolve(item)
+                if product:
+                    if lat is not None and not owner_id:
+                        distance = _distance(product.shop, lat, lng)
+                        if distance is None or distance > radius:
+                            continue
+                    suggestion = _listing(request, product)
+                    score = item.get("confidence")
+                    if type(score) in (float, int) and 0 <= score <= 1:
+                        suggestion["confidence"] = score
+                    response["suggestions"].append(suggestion)
+            return response
+        product = resolve(primary)
+        if not product or confidence < settings.AI_MIN_CONFIDENCE:
+            return response
+        response.update(found=True, confidence=confidence, message="Product recognized successfully.")
+        response["product"] = _listing(request, product)
+        if owner_id:
+            response["shop_product"] = {
+                "id": product.pk, "name": product.name, "unit": product.unit,
+                "selling_price": float(product.selling_price), "stock_quantity": float(product.stock_quantity),
             }
-            public_shops = [
-                shop for shop in shops
-                if isinstance(shop, dict) and _catalog_id(shop.get("shop_id")) in public_shop_ids
-            ]
-            if "all_matching_products" in ai_result:
-                ai_result["all_matching_products"] = public_matches
-            if "shops" in ai_result:
-                ai_result["shops"] = public_shops
-            if len(public_shops) != len(shops) or len(public_matches) != len(all_matching):
-                ai_result["has_stock_nearby"] = bool(public_shops)
-
-        # Prefer Django's display image on surviving public results.
-        def _get_display_url(pid_val):
-            try:
-                pid_int = int(pid_val)
-                disp = ProductImage.objects.filter(
-                    product_id=pid_int,
-                    kind=ProductImage.Kind.DISPLAY,
-                ).first()
-                if disp and disp.image:
-                    return request.build_absolute_uri(disp.image.url)
-            except Exception:
-                pass
-            return None
-
-        for item in [ai_result.get("product"), *(ai_result.get("all_matching_products") or [])]:
-            if item:
-                disp_url = _get_display_url(item["id"])
-                if disp_url:
-                    item["image"] = disp_url
-
-        # 6. Check optional shop_id parameter
-        shop_id_val = request.data.get("shop_id")
-        shop_product_payload = None
-
-        if shop_id_val is not None and str(shop_id_val).strip() != "":
-            user = request.user
-            target_shop = None
-            try:
-                s_id = int(shop_id_val)
-                target_shop = Shop.objects.filter(pk=s_id).first()
-            except (ValueError, TypeError):
-                target_shop = None
-
-            # Verify caller owns that shop or is an assigned worker
-            has_access = False
-            if target_shop:
-                if user.is_owner and getattr(user, "owned_shop", None) == target_shop:
-                    has_access = True
-                elif user.is_worker and user.assigned_shop_id == target_shop.id:
-                    has_access = True
-
-            if has_access and target_shop and matched_prod and matched_prod.get("id"):
-                shop_product = None
-                # Match by AI product id first if it belongs to target_shop
-                try:
-                    candidate_id = int(matched_prod["id"])
-                    shop_product = Product.objects.filter(
-                        pk=candidate_id,
-                        shop=target_shop,
-                    ).first()
-                except Exception:
-                    shop_product = None
-
-                # Otherwise match by name + brand + size inside that shop
-                if not shop_product:
-                    name_q = (matched_prod.get("name") or "").strip()
-                    brand_q = (matched_prod.get("brand") or "").strip()
-                    size_q = (matched_prod.get("size") or "").strip()
-
-                    qs = Product.objects.filter(shop=target_shop)
-                    if name_q:
-                        qs = qs.filter(name__iexact=name_q)
-                    if brand_q:
-                        qs = qs.filter(brand__iexact=brand_q)
-                    if size_q:
-                        qs = qs.filter(size__iexact=size_q)
-                    shop_product = qs.first()
-
-                if shop_product:
-                    shop_product_payload = {
-                        "id": shop_product.id,
-                        "name": shop_product.name,
-                        "selling_price": float(shop_product.selling_price or 0.0),
-                        "stock_quantity": float(shop_product.stock_quantity or 0.0),
-                        "unit": shop_product.unit,
-                    }
-
-        ai_result["shop_product"] = shop_product_payload
-        return Response(ai_result, status=status.HTTP_200_OK)
+        # Recheck the identity for every listing, even when the service supplied a valid ID.
+        eligible = {}
+        for item in [primary, *matches]:
+            row = resolve(item)
+            if not row or identity(row) != identity(product) or row.stock_quantity <= 0:
+                continue
+            distance = _distance(row.shop, lat, lng) if lat is not None and not owner_id else None
+            if lat is not None and not owner_id and (distance is None or distance > radius):
+                continue
+            eligible[row.pk] = (row, distance)
+        offers = _current_offers(eligible) if not owner_id else {}
+        for row, distance in sorted(eligible.values(), key=lambda pair: (
+            pair[1] if pair[1] is not None else 0, pair[0].selling_price, pair[0].pk,
+        )):
+            listing = _listing(request, row)
+            listing["distance_km"] = distance
+            response["all_matching_products"].append(listing)
+            shop = row.shop
+            response["shops"].append({
+                "shop_id": shop.pk, "product_id": row.pk, "name": shop.name, "price": listing["price"],
+                "stock_quantity": float(row.stock_quantity), "address": shop.address, "phone": shop.phone,
+                "distance_km": distance, "lat": float(shop.latitude) if shop.show_location and shop.latitude is not None else None,
+                "lng": float(shop.longitude) if shop.show_location and shop.longitude is not None else None,
+                "offers": offers.get(row.pk, []),
+            })
+        if response["shops"]:
+            response["has_stock_nearby"] = True
+            response["product"] = response["all_matching_products"][0]
+        elif not owner_id:
+            response["product"].update(store_id="", store_name="", stock_quantity=0)
+        return response
 
 
+def _guidance(result, fallback):
+    message = result.get("message")
+    if isinstance(message, str) and message in {
+        "Multiple products detected. Scan one label at a time.",
+        "The photo is too dark. Turn on the light and try again.",
+        "Hold the camera steady and focus on the full label.",
+        "The label conflicts with the catalog. Check the size or scan again.",
+        "Similar products detected. Scan the barcode or show the full variant label.",
+        "This barcode is not in the available catalogue.",
+    }:
+        return message
+    return fallback
 
+
+def _listing(request, product):
+    display = product.scan_display_photos
+    return {
+        "id": str(product.pk), "store_id": str(product.shop_id), "store_name": product.shop.name,
+        "name": product.name, "brand": product.brand, "size": product.size, "category": product.category,
+        "unit": product.unit, "barcode": product.barcode, "price": float(product.selling_price),
+        "mrp": float(product.mrp), "stock_quantity": float(product.stock_quantity),
+        "image": request.build_absolute_uri(display[0].image.url) if display and display[0].image else None,
+    }
+
+
+def _distance(shop, latitude, longitude):
+    if not shop.show_location or shop.latitude is None or shop.longitude is None:
+        return None
+    a, b = map(math.radians, (latitude, float(shop.latitude)))
+    delta = math.radians(float(shop.longitude) - longitude)
+    h = math.sin((b - a) / 2) ** 2 + math.cos(a) * math.cos(b) * math.sin(delta / 2) ** 2
+    return round(12742 * math.asin(math.sqrt(min(1, h))), 3)
+
+
+def _current_offers(eligible):
+    if not eligible:
+        return {}
+    now = timezone.now()
+    offers = Offer.objects.filter(
+        shop_id__in={row.shop_id for row, _ in eligible.values()}, draft=False, is_active=True,
+        start_date__lte=now, end_date__gte=now, shop__status=Shop.Status.PUBLISHED,
+        shop__show_location=True, shop__latitude__isnull=False, shop__longitude__isnull=False,
+    ).prefetch_related("products")
+    by_product = {}
+    for offer in offers:
+        targets = {item.pk for item in offer.products.all()} | {offer.applicable_product_id}
+        for pid, (row, _) in eligible.items():
+            if row.shop_id == offer.shop_id and (offer.scope == Offer.Scope.STORE_WIDE or pid in targets):
+                by_product.setdefault(pid, []).append({
+                    "title": offer.title, "discount_type": offer.discount_type,
+                    "discount_value": str(offer.discount_value), "terms": offer.terms,
+                })
+    return by_product
 
 
 class GuestProductScanThrottle(SimpleRateThrottle):
@@ -396,6 +447,6 @@ class GuestProductScanView(ProductScanView):
     throttle_classes = [GuestProductScanThrottle]
 
     def post(self, request, *args, **kwargs):
-        if "shop_id" in request.data:
+        if "shop_id" in request.data or "scope" in request.data:
             return Response({"shop_id": ["Shop-specific scans require the Owner App."]}, status=400)
         return super().post(request, *args, **kwargs)

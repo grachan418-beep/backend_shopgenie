@@ -112,10 +112,11 @@ class MyShopTests(TestCase):
         c = self._auth_owner()
         resp = c.patch("/api/shops/my_shop/", {"name": "Renamed Shop", "phone": "9876543210"}, format="json")
         self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
-        self.assertEqual(resp.data["name"], "Renamed Shop")
+        self.assertEqual(resp.data["name"], "My Shop")
         self.assertEqual(resp.data["phone"], "+919876543210")
         self.shop.refresh_from_db()
-        self.assertEqual(self.shop.name, "Renamed Shop")
+        self.assertEqual(self.shop.name, "My Shop")
+        self.assertEqual(self.shop.change_requests.get().changes, {"name": "Renamed Shop"})
 
     def test_owner_sets_map_location_and_visibility(self):
         response = self._auth_owner().patch(
@@ -130,9 +131,12 @@ class MyShopTests(TestCase):
         self.assertEqual(
             response.status_code, status.HTTP_200_OK, response.content
         )
-        self.assertEqual(str(response.data["latitude"]), "12.9716000")
-        self.assertEqual(str(response.data["longitude"]), "77.5946000")
-        self.assertTrue(response.data["show_location"])
+        self.assertIsNone(response.data["latitude"])
+        self.assertIsNone(response.data["longitude"])
+        self.assertFalse(response.data["show_location"])
+        self.assertEqual(self.shop.change_requests.get().changes, {
+            "latitude":"12.9716000", "longitude":"77.5946000", "show_location":True,
+        })
 
     def test_owner_cannot_enable_map_location_without_coordinates(self):
         response = self._auth_owner().patch(
@@ -219,6 +223,15 @@ class OwnerDashboardTests(TestCase):
         self.assertEqual(data["low_stock_products"], 1)
         self.assertEqual(data["total_invoices"], 1)
         self.assertEqual(data["total_sales"], 180.0)
+
+    def test_database_disconnect_returns_retryable_error(self):
+        from unittest.mock import patch
+        from django.db import OperationalError
+        with patch("shops.views.ShopViewSet.get_queryset", side_effect=OperationalError("private")):
+            response = self.client.get("/api/shops/")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "1")
+        self.assertNotIn(b"private", response.content)
 
     def test_unauthenticated_rejected(self):
         c = APIClient()
@@ -401,6 +414,7 @@ class NotificationTests(TestCase):
         self.client.force_authenticate(user=self.user)
 
     def test_user_can_read_and_update_notifications(self):
+        self.assertEqual(self.client.post("/api/notifications/", {}, format="json").status_code, 405)
         n1 = Notification.objects.create(recipient=self.user, title="Sale Alert", message="10% off today!")
         resp = self.client.get("/api/notifications/")
         self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)

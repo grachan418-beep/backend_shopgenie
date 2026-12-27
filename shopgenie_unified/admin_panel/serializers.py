@@ -63,6 +63,10 @@ class AdminShopSerializer(serializers.ModelSerializer):
 
 
 class AdminShopUpdateSerializer(ShopOwnerSerializer):
+    def update(self, instance, validated_data):
+        # An approved admin edit must bypass the owner's change-request queue.
+        return serializers.ModelSerializer.update(self, instance, validated_data)
+
     class Meta:
         model = Shop
         fields = [

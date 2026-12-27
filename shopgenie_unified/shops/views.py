@@ -1,3 +1,4 @@
+from zoneinfo import ZoneInfo
 from django.utils import timezone
 from django.db.models import Sum, Count, F, DecimalField, ExpressionWrapper
 from django_filters.rest_framework import DjangoFilterBackend
@@ -100,16 +101,21 @@ class ShopViewSet(viewsets.ReadOnlyModelViewSet):
             )
 
         now = timezone.now()
-        start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_of_day = timezone.localtime(now, ZoneInfo(shop.business_timezone)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
 
         # Product metrics
         total_products = Product.objects.filter(shop=shop).count()
-        available_products = Product.objects.filter(shop=shop, status=Product.Status.PUBLISHED).count()
-        low_stock_products = Product.objects.filter(shop=shop, stock_quantity__lte=5).count()
-        low_stock_items = Product.objects.filter(
-            shop=shop,
+        available_products = Product.objects.filter(
+            shop=shop, status=Product.Status.PUBLISHED, stock_quantity__gt=0
+        ).count()
+        low_stock = Product.objects.filter(
+            shop=shop, status=Product.Status.PUBLISHED,
             stock_quantity__lte=5,
-        ).order_by("stock_quantity", "name")[:10]
+        )
+        low_stock_products = low_stock.count()
+        low_stock_items = low_stock.prefetch_related("images").order_by("stock_quantity", "name")[:10]
         inventory_valuation_cost = Product.objects.filter(shop=shop).aggregate(
             total=Sum(
                 ExpressionWrapper(
@@ -129,7 +135,7 @@ class ShopViewSet(viewsets.ReadOnlyModelViewSet):
 
         # Offer metrics
         active_offers = Offer.objects.filter(
-            shop=shop, is_active=True, start_date__lte=now, end_date__gte=now
+            shop=shop, is_active=True, draft=False, start_date__lte=now, end_date__gte=now
         ).count()
 
         # Sales & Invoice metrics
@@ -199,15 +205,13 @@ class OfferViewSet(viewsets.ModelViewSet):
 
         # Customer or public request
         qs = Offer.objects.filter(
+            draft=False,
             is_active=True,
             shop__status=Shop.Status.PUBLISHED,
             shop__show_location=True,
             shop__latitude__isnull=False,
             shop__longitude__isnull=False,
         )
-        shop_id = self.request.query_params.get("shop")
-        if shop_id:
-            qs = qs.filter(shop_id=shop_id)
         now = timezone.now()
         return qs.filter(start_date__lte=now, end_date__gte=now)
 
@@ -215,7 +219,8 @@ class OfferViewSet(viewsets.ModelViewSet):
         shop = getattr(self.request.user, "owned_shop", None)
         if not shop:
             raise permissions.exceptions.PermissionDenied("User must have an owned shop to create offers.")
-        _require_public_shop_location(shop)
+        if serializer.validated_data.get("is_active", True):
+            _require_public_shop_location(shop)
         serializer.save(shop=shop)
 
     def perform_update(self, serializer):
@@ -254,9 +259,6 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
             shop__latitude__isnull=False,
             shop__longitude__isnull=False,
         )
-        shop_id = self.request.query_params.get("shop")
-        if shop_id:
-            qs = qs.filter(shop_id=shop_id)
         return qs
 
     def perform_create(self, serializer):

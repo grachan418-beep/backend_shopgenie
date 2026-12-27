@@ -3,7 +3,6 @@ from math import asin, cos, radians, sin, sqrt
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
-from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import mixins, permissions, serializers, status, viewsets
@@ -15,7 +14,7 @@ from rest_framework.views import APIView
 from accounts.input_validation import normalize_indian_phone, validate_person_or_shop_name
 from accounts.models import CustomUser, Notification, Shop
 from accounts.serializers import NotificationSerializer
-from products.models import Product, ProductImage
+from products.models import Product
 from products.serializers import ProductPublicSerializer
 from shops.serializers import ShopPublicSerializer
 
@@ -25,10 +24,6 @@ from .models import CustomerPresentationProfile, FollowedShop, NotificationPrefe
 
 def published_products():
     return Product.objects.filter(status=Product.Status.PUBLISHED, shop__status=Shop.Status.PUBLISHED)
-
-
-def product_images():
-    return Prefetch("images", queryset=ProductImage.objects.filter(kind=ProductImage.Kind.DISPLAY))
 
 
 class CustomerAccess:
@@ -99,7 +94,7 @@ class CustomerInbox(CustomerAccess, mixins.ListModelMixin, viewsets.GenericViewS
     serializer_class = NotificationSerializer
 
     def get_queryset(self):
-        return Notification.objects.filter(recipient=self.request.user)
+        return Notification.objects.filter(recipient=self.request.user, notification_type__startswith="CUSTOMER_")
 
 
 class CatalogReferenceView(CustomerAccess, APIView):
@@ -123,7 +118,7 @@ class SavedProductsView(CatalogReferenceView):
             account=request.user, product__in=published_products()
         ).select_related("product", "product__shop")
         records = records.prefetch_related(
-            Prefetch("product__images", queryset=ProductImage.objects.filter(kind=ProductImage.Kind.DISPLAY))
+            "product__images"
         )
         return Response(ProductPublicSerializer(
             [record.product for record in records], many=True, context={"request": request}
@@ -197,7 +192,7 @@ class FollowedShopProductsView(CustomerAccess, mixins.ListModelMixin, viewsets.G
             FollowedShop, account=self.request.user, shop_id=self.kwargs["catalog_id"],
             shop__status=Shop.Status.PUBLISHED,
         )
-        return published_products().filter(shop=follow.shop).order_by("name", "pk").select_related("shop").prefetch_related(product_images())
+        return published_products().filter(shop=follow.shop).order_by("name", "pk").select_related("shop").prefetch_related("images")
 
 
 class LocationSerializer(serializers.ModelSerializer):
@@ -241,9 +236,7 @@ class ShoppingListView(CatalogReferenceView):
         records = ShoppingListItem.objects.filter(account=request.user)
         visible = list(records.filter(product__in=published_products()).select_related(
             "product", "product__shop"
-        ).prefetch_related(Prefetch(
-            "product__images", queryset=ProductImage.objects.filter(kind=ProductImage.Kind.DISPLAY)
-        )))
+        ).prefetch_related("product__images"))
         products = ProductPublicSerializer(
             [item.product for item in visible], many=True, context={"request": request}
         ).data

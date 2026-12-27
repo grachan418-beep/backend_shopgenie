@@ -7,7 +7,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.filters import SearchFilter, OrderingFilter
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from .identity import barcode_key, identity
 from accounts.models import Shop
 from .models import Product, ProductImage
 from .serializers import (
@@ -21,6 +22,8 @@ from .ai_sync import sync_product_to_ai, remove_product_from_ai
 
 
 def is_owner_or_worker(user, shop):
+    if not user.is_active:
+        return False
     if user.is_owner and getattr(user, "owned_shop", None) == shop:
         return True
     if (
@@ -39,7 +42,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.all()
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ["shop", "category"]
-    search_fields = ["name", "category"]
+    search_fields = ["name", "category", "brand", "size", "barcode"]
     ordering_fields = ["name", "category", "mrp", "selling_price", "created_at"]
     ordering = ["-created_at"]
 
@@ -52,14 +55,17 @@ class ProductViewSet(viewsets.ModelViewSet):
         return ProductPublicSerializer
 
     def get_queryset(self):
-        qs = Product.objects.all()
+        qs = Product.objects.select_related("shop").prefetch_related("images")
+        if self.action in ("update", "partial_update"):
+            qs = qs.select_for_update(of=("self",))
         user = self.request.user
         if user.is_authenticated and (user.is_owner or user.is_worker):
+            if not user.is_active:
+                return qs.none()
             if user.is_worker and not user.can_view_products:
                 return qs.none()
             shop = user.effective_shop
-            if shop:
-                return qs.filter(shop=shop)
+            return qs.filter(shop=shop) if shop else qs.none()
         return qs.filter(
             status=Product.Status.PUBLISHED,
             shop__status=Shop.Status.PUBLISHED,
@@ -67,6 +73,8 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        if not isinstance(request.data, dict):
+            raise ValidationError({"detail": "A product object is required."})
         client_uuid_raw = request.data.get("client_uuid")
         if client_uuid_raw:
             try:
@@ -129,6 +137,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         if not is_owner_or_worker(self.request.user, shop):
             raise PermissionDenied("You do not have permission to add products to this shop.")
 
+        self._check_duplicate(serializer, shop)
         product = serializer.save()
 
         if has_image_files and display_image:
@@ -162,18 +171,54 @@ class ProductViewSet(viewsets.ModelViewSet):
         headers = self.get_success_headers(response_serializer.data)
         return Response(response_serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
+    @staticmethod
+    def _check_duplicate(serializer, shop):
+        # Serialize competing registrations in the same shop, including retries
+        # from different devices with different client UUIDs.
+        Shop.objects.select_for_update().get(pk=shop.pk)
+        data = serializer.validated_data
+        current = serializer.instance
+        if data.get("status", getattr(current, "status", None)) == Product.Status.ARCHIVED:
+            return
+        listings = Product.objects.filter(shop=shop).exclude(status=Product.Status.ARCHIVED)
+        if current:
+            listings = listings.exclude(pk=current.pk)
+        candidate = Product(**{
+            field: data.get(field, getattr(current, field, default))
+            for field, default in (("name", ""), ("brand", ""), ("size", ""), ("unit", Product.Unit.PIECE), ("barcode", ""))
+        })
+        key = identity(candidate)
+        code = barcode_key(candidate.barcode)
+        for listing in listings.only("name", "brand", "size", "unit", "barcode").iterator():
+            if code and barcode_key(listing.barcode) == code:
+                raise ValidationError({"barcode": "This barcode is already registered in your shop."})
+            other = identity(listing)
+            if key[:4] == other[:4] and not (code and other[4]):
+                raise ValidationError({"name": "This product is already in your shop. Update its stock instead."})
+
     def perform_create(self, serializer):
         shop = serializer.validated_data["shop"]
         if not is_owner_or_worker(self.request.user, shop):
             raise PermissionDenied("You do not have permission to add products to this shop.")
         serializer.save()
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        # Read the latest stock after any in-flight sale or adjustment.
+        return super().update(request, *args, **kwargs)
+
     def perform_update(self, serializer):
         if not is_owner_or_worker(self.request.user, serializer.instance.shop):
             raise PermissionDenied()
         if serializer.validated_data.get("shop", serializer.instance.shop) != serializer.instance.shop:
             raise PermissionDenied("A product cannot be moved to another shop.")
-        serializer.save()
+        old_status = serializer.instance.status
+        if {"name", "brand", "size", "unit", "barcode", "status"} & serializer.validated_data.keys():
+            self._check_duplicate(serializer, serializer.instance.shop)
+        product = serializer.save()
+        if product.status != old_status:
+            action = sync_product_to_ai if product.status == Product.Status.PUBLISHED else remove_product_from_ai
+            transaction.on_commit(lambda: action(product.pk))
 
     def perform_destroy(self, instance):
         if not is_owner_or_worker(self.request.user, instance.shop):
@@ -322,6 +367,15 @@ class ProductImageDeleteView(APIView):
         if not is_owner_or_worker(request.user, product.shop):
             raise PermissionDenied("You do not have permission to manage images for this product.")
         image = get_object_or_404(product.images, pk=image_id)
+        if request.query_params.get("signed") == "1":
+            from shopgenie.storage import PrivateMediaStorage
+            if not isinstance(image.image.storage, PrivateMediaStorage):
+                return Response({"detail": "Signed media unavailable."}, status=503)
+            try:
+                url = image.image.storage.signed_url(image.image.name)
+            except (OSError, ValueError):
+                return Response({"detail": "Signed media unavailable."}, status=503)
+            return Response({"url": url, "expires_in": 60}, headers={"Cache-Control": "private, no-store"})
         try:
             file = image.image.open("rb")
         except (OSError, ValueError):

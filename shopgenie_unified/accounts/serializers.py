@@ -236,7 +236,7 @@ class NotificationSerializer(serializers.ModelSerializer):
             "is_read",
             "created_at",
         ]
-        read_only_fields = ["id", "recipient", "created_at"]
+        read_only_fields = ["id", "recipient", "created_at", "title", "message", "notification_type"]
 
 
 class SupabaseProfileUpdateSerializer(serializers.Serializer):

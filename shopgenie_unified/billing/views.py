@@ -1,6 +1,6 @@
 from django.db import IntegrityError, transaction
 from django.db.models import F
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from rest_framework import viewsets, permissions, status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -12,11 +12,7 @@ from inventory.models import StockAdjustment
 
 
 def user_effective_shop(user):
-    if user.is_owner and getattr(user, "owned_shop", None):
-        return user.owned_shop
-    if user.is_worker and user.is_worker_active and user.assigned_shop_id:
-        return user.assigned_shop
-    return None
+    return user.effective_shop if user.is_active else None
 
 
 class IsShopMember(permissions.BasePermission):
@@ -32,6 +28,7 @@ class IsShopMember(permissions.BasePermission):
 
 class InvoiceViewSet(viewsets.ViewSet):
     permission_classes = [IsShopMember]
+    create_serializer = InvoiceCreateSerializer
 
     def _require_billing_permission(self, request):
         user = request.user
@@ -63,13 +60,13 @@ class InvoiceViewSet(viewsets.ViewSet):
 
     def retrieve(self, request, pk=None):
         shop = user_effective_shop(request.user)
-        if shop is None:
+        if shop is None or (request.user.is_worker and not request.user.can_view_invoices):
             raise PermissionDenied("No authorized shop")
         try:
             inv = Invoice.objects.get(pk=pk, shop=shop)
         except Invoice.DoesNotExist:
             raise ValidationError({"detail": "Invoice not found"})
-        items = InvoiceItemSerializer(inv.items.all(), many=True).data
+        items = InvoiceItemSerializer(inv.items.select_related("product"), many=True).data
         return Response(
             {
                 "id": inv.id,
@@ -89,7 +86,7 @@ class InvoiceViewSet(viewsets.ViewSet):
         if shop is None:
             raise PermissionDenied("No authorized shop")
 
-        serializer = InvoiceCreateSerializer(data=request.data)
+        serializer = self.create_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         key = serializer.validated_data["idempotency_key"]
         client_created_at = serializer.validated_data.get("client_created_at")
@@ -138,7 +135,9 @@ class InvoiceViewSet(viewsets.ViewSet):
                         },
                         status=status.HTTP_409_CONFLICT,
                     )
-                items = InvoiceItemSerializer(existing.items.all(), many=True).data
+                if request.user.is_worker and not request.user.can_view_invoices and existing.created_by_id != request.user.pk:
+                    raise PermissionDenied("This invoice belongs to another operator.")
+                items = InvoiceItemSerializer(existing.items.select_related("product"), many=True).data
                 return Response(
                     {
                         "id": existing.id,
@@ -156,7 +155,7 @@ class InvoiceViewSet(viewsets.ViewSet):
             # We own this invoice row; validate and deduct stock in the same
             # transaction so stock deduction and invoice creation are atomic.
             locked = Product.objects.select_for_update().filter(
-                id__in=product_ids
+                id__in=product_ids, shop=shop
             ).order_by("id")
             products = {p.id: p for p in locked}
             if len(products) != len(product_ids):
@@ -167,8 +166,6 @@ class InvoiceViewSet(viewsets.ViewSet):
             adjustments = []
             for item in raw_items:
                 product = products[item["product"]]
-                if product.shop_id != shop.id:
-                    raise ValidationError({"items": f"Product {product.id} does not belong to this shop"})
                 if product.status != Product.Status.PUBLISHED:
                     raise ValidationError({"items": f"Product {product.id} is not available"})
                 quantity = Decimal(str(item["quantity"]))
@@ -182,8 +179,12 @@ class InvoiceViewSet(viewsets.ViewSet):
                         }],
                     })
                 unit_price = product.selling_price
-                line_total = unit_price * quantity
+                if product.unit == Product.Unit.PIECE and quantity != quantity.to_integral_value():
+                    raise ValidationError({"items": "Piece quantities must be whole numbers."})
+                line_total = (unit_price * quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 total += line_total
+                if total >= 1_000_000_000_000:
+                    raise ValidationError({"items": "Invoice total exceeds the supported amount."})
                 invoice_items.append(
                     InvoiceItem(
                         invoice=inv,
@@ -213,7 +214,7 @@ class InvoiceViewSet(viewsets.ViewSet):
 
         # Refresh to read committed stock values
         inv.refresh_from_db()
-        data = InvoiceItemSerializer(inv.items.all(), many=True).data
+        data = InvoiceItemSerializer(inv.items.select_related("product"), many=True).data
         return Response(
             {
                 "id": inv.id,

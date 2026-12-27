@@ -1,4 +1,5 @@
 from datetime import timedelta
+import logging
 import secrets
 import string
 
@@ -11,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework import viewsets, permissions
+from rest_framework import mixins, viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from .serializers import (
@@ -27,8 +28,10 @@ from .serializers import (
     SupabaseProfileUpdateSerializer,
 )
 from .models import CustomUser, Profile, Shop, Notification
-from django.db import IntegrityError, connection, transaction
-from .authentication import SupabaseJWTAuthentication
+from django.db import IntegrityError, transaction
+from .authentication import SupabaseJWTAuthentication, can_link_legacy_account, link_legacy_account
+from customer_activity.authentication import confirmed_google_identity, is_personal_account
+from customer_activity.models import CustomerPresentationProfile
 from .input_validation import normalize_indian_phone, validate_person_or_shop_name
 from .email_verification import (
     is_email_access_allowed,
@@ -50,6 +53,9 @@ from .throttles import (
     PasswordResetEmailThrottle,
     WorkerLoginThrottle,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _profile_payload(user):
@@ -218,84 +224,94 @@ class SupabaseProfileView(APIView):
             raise PermissionDenied("Verified Google sign-in is required.")
         subject, email, _ = identity
 
-        serializer = SupabaseProfileUpdateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        for field in ("full_name", "shop_name", "phone_number"):
-            if not data.get(field):
-                raise ValidationError({field: "This field is required."})
-        try:
-            full_name = validate_person_or_shop_name(data["full_name"])
-            shop_name = validate_person_or_shop_name(data["shop_name"])
-            phone = normalize_indian_phone(data["phone_number"])
-        except DjangoValidationError as error:
-            raise ValidationError(error.messages) from error
-
+        if not isinstance(request.data, dict) or (
+            "existing_password" not in request.data
+            and not all(request.data.get(field) for field in ("full_name", "shop_name", "phone_number"))
+        ):
+            raise ValidationError({"detail": "Name, shop name and phone number are required."})
         if not self._google_email_confirmed(subject, email):
             raise PermissionDenied("Your Google email could not be verified.")
 
         try:
             with transaction.atomic():
-                user = CustomUser.objects.filter(supabase_user_id=subject).first()
+                user = CustomUser.objects.select_for_update().filter(supabase_user_id=subject).first()
                 if user is not None:
-                    if (not user.is_owner or not user.is_active or not user.is_email_verified
-                            or user.is_staff or user.is_superuser or user.email.lower() != email):
+                    if not is_personal_account(user) or user.email.casefold() != email:
                         raise PermissionDenied("Use your existing account sign-in method.")
-                    return Response(self._payload(Profile.objects.get(user=user)))
-                existing = CustomUser.objects.select_for_update().filter(email__iexact=email).first()
-                if existing is not None:
-                    if (not existing.is_owner or not existing.is_active
-                            or existing.is_staff or existing.is_superuser
-                            or existing.supabase_user_id is not None
-                            or not existing.has_usable_password()
-                            or Profile.objects.filter(user=existing).exists()):
-                        raise PermissionDenied("Use your existing account sign-in method.")
-                    password = request.data.get("existing_password")
-                    if (not isinstance(password, str) or len(password) > 1024
-                            or not check_password(password, existing.password)):
-                        raise PermissionDenied({
-                            "detail": "Enter the correct password for your existing ShopGenie owner account.",
-                            "code": "existing_owner_confirmation_required",
-                        })
-                    existing.supabase_user_id = subject
-                    existing.is_email_verified = True
-                    existing.email_verification_required = False
-                    existing.verified_at = existing.verified_at or timezone.now()
-                    existing.save(update_fields=[
-                        "supabase_user_id", "is_email_verified",
-                        "email_verification_required", "verified_at",
-                    ])
-                    profile = Profile.objects.create(
-                        user=existing, supabase_user_id=subject,
-                        full_name=" ".join(filter(None, (existing.first_name, existing.last_name))) or full_name,
-                        phone_number=existing.phone_number,
-                    )
-                    return Response(self._payload(profile))
+                    if user.is_owner:
+                        profile = Profile.objects.filter(user=user, supabase_user_id=subject).first()
+                        if not profile:
+                            raise PermissionDenied("A verified Owner profile is required.")
+                        return Response(self._payload(profile))
+                    if hasattr(user, "owned_shop") or Profile.objects.filter(user=user).exists():
+                        raise PermissionDenied("This account already has business records.")
+                else:
+                    existing = CustomUser.objects.select_for_update().filter(email__iexact=email).first()
+                    if existing is not None:
+                        if not existing.is_owner or not can_link_legacy_account(existing):
+                            raise PermissionDenied("Use your existing account sign-in method.")
+                        link_legacy_account(existing, subject, request.data.get("existing_password"))
+                        return Response(self._payload(existing.supabase_profile))
+
+                serializer = SupabaseProfileUpdateSerializer(data=request.data)
+                serializer.is_valid(raise_exception=True)
+                data = serializer.validated_data
+                if not all(data.get(field) for field in ("full_name", "shop_name", "phone_number")):
+                    raise ValidationError({"detail": "Name, shop name and phone number are required."})
+                try:
+                    full_name = validate_person_or_shop_name(data["full_name"])
+                    shop_name = validate_person_or_shop_name(data["shop_name"])
+                    phone = normalize_indian_phone(data["phone_number"])
+                except DjangoValidationError as error:
+                    raise ValidationError(error.messages) from error
+
+                if CustomUser.objects.filter(role=CustomUser.Role.SHOP_OWNER, phone_number=phone).exists():
+                    raise ValidationError({"phone_number": ["This mobile number is already registered to an Owner account."]})
                 first_name, _, last_name = full_name.partition(" ")
-                user = CustomUser.objects.create_user(
-                    email=email, username=f"supabase_{subject.hex}", first_name=first_name,
-                    last_name=last_name, role=CustomUser.Role.SHOP_OWNER,
-                    supabase_user_id=subject, is_email_verified=True,
-                    verified_at=timezone.now(), phone_number=phone,
-                )
+                if user is None:
+                    user = CustomUser.objects.create_user(
+                        email=email, username=f"supabase_{subject.hex}", first_name=first_name,
+                        last_name=last_name, role=CustomUser.Role.SHOP_OWNER,
+                        supabase_user_id=subject, is_email_verified=True,
+                        verified_at=timezone.now(), phone_number=phone,
+                    )
+                else:
+                    # Customer activity stays attached to this same primary key.
+                    CustomerPresentationProfile.objects.get_or_create(
+                        account=user,
+                        defaults={
+                            "full_name": " ".join(filter(None, (user.first_name, user.last_name))),
+                            "phone_number": user.phone_number,
+                        },
+                    )
+                    user.role = CustomUser.Role.SHOP_OWNER
+                    user.first_name, user.last_name = first_name, last_name
+                    user.phone_number = phone
+                    user.save(update_fields=["role", "first_name", "last_name", "phone_number"])
                 profile = Profile.objects.create(
                     user=user, supabase_user_id=subject, full_name=full_name, phone_number=phone,
                 )
                 Shop.objects.create(owner=user, name=shop_name, phone=phone, status=Shop.Status.PENDING)
         except IntegrityError as error:
+            cause = error.__cause__
+            diagnostics = getattr(cause, "diag", None)
+            logger.warning(
+                "Google owner registration integrity failure: sqlstate=%s table=%s constraint=%s column=%s",
+                getattr(cause, "sqlstate", None),
+                getattr(diagnostics, "table_name", None),
+                getattr(diagnostics, "constraint_name", None),
+                getattr(diagnostics, "column_name", None),
+            )
+            if getattr(diagnostics, "constraint_name", None) == "unique_account_phone_per_role":
+                raise ValidationError({
+                    "phone_number": ["This mobile number is already registered to an Owner account."],
+                }) from error
             raise PermissionDenied("Use your existing account sign-in method.") from error
         return Response(self._payload(profile), status=status.HTTP_201_CREATED)
 
     @staticmethod
     def _google_email_confirmed(subject, email):
-        # Auth owns verification. Supabase user metadata is editable.
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT EXISTS (SELECT 1 FROM auth.users "
-                "WHERE id = %s AND lower(email) = %s AND email_confirmed_at IS NOT NULL)",
-                [subject, email],
-            )
-            return cursor.fetchone()[0]
+        return confirmed_google_identity(subject, email)
 
     @staticmethod
     def _payload(profile):
@@ -353,12 +369,13 @@ class SupabaseProfileView(APIView):
             if shop is None and "shop_name" in data:
                 shop = Shop(owner=user, name=data["shop_name"])
             if shop is not None:
-                for request_field, model_field in shop_fields.items():
-                    if request_field in data:
-                        setattr(shop, model_field, data[request_field])
+                from shops.storefront import apply_owner_edits
+                changes = {field: data[key] for key, field in shop_fields.items() if key in data}
                 if "phone_number" in data:
-                    shop.phone = data["phone_number"].strip()
-                shop.save()
+                    changes["phone"] = data["phone_number"].strip()
+                if not shop.pk:
+                    shop.save()
+                apply_owner_edits(shop, changes)
 
             profile.save()
 
@@ -604,12 +621,13 @@ class PasswordResetConfirmView(APIView):
         )
 
 
-class NotificationViewSet(viewsets.ModelViewSet):
+class NotificationViewSet(mixins.UpdateModelMixin, mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
+    http_method_names = ["get", "patch", "post", "delete", "head", "options"]
     serializer_class = NotificationSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        qs = Notification.objects.filter(recipient=self.request.user)
+        qs = Notification.objects.filter(recipient=self.request.user).exclude(notification_type__startswith="CUSTOMER_")
         unread = self.request.query_params.get("unread_only")
         if unread and unread.lower() in ("true", "1", "t"):
             qs = qs.filter(is_read=False)
@@ -617,5 +635,5 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"])
     def read_all(self, request):
-        Notification.objects.filter(recipient=request.user, is_read=False).update(is_read=True)
+        self.get_queryset().filter(is_read=False).update(is_read=True)
         return Response({"status": "all_marked_read"})

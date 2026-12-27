@@ -1,5 +1,7 @@
 from unittest.mock import patch
 from uuid import uuid4
+import jwt
+from django.utils import timezone
 
 from django.core.management import call_command
 from django.core.cache import cache
@@ -147,6 +149,30 @@ class CustomerActivityTests(TestCase):
         self.assertEqual(owner.role, CustomUser.Role.SHOP_OWNER)
         self.assertEqual(APIClient().get("/api/customer/shopping-list/").status_code, 401)
 
+    @override_settings(SUPABASE_URL="https://auth.example.test", CUSTOMER_OAUTH_SUPABASE_KEY="fixture",
+                       SUPABASE_JWT_SECRET="isolated-test-signing-key-for-google-callback")
+    @patch("customer_activity.authentication.confirmed_google_identity", return_value=True)
+    @patch("customer_activity.authentication.requests.post")
+    def test_google_callback_decodes_real_bearer_header(self, post, confirm):
+        owner = self.make_user("linked", CustomUser.Role.SHOP_OWNER)
+        claims = {
+            "iss": "https://auth.example.test/auth/v1", "aud": "authenticated",
+            "sub": str(owner.supabase_user_id), "email": owner.email,
+            "exp": int(timezone.now().timestamp()) + 60,
+            "app_metadata": {"provider": "google"},
+        }
+        post.return_value.json.return_value = {"access_token": jwt.encode(
+            claims, "isolated-test-signing-key-for-google-callback", algorithm="HS256"
+        )}
+        response = APIClient().post("/api/customer/session/google/", {
+            "code": "c" * 32, "verifier": "v" * 64,
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        confirm.assert_called_once_with(owner.supabase_user_id, owner.email)
+        self.assertEqual(response.data["user"]["id"], owner.pk)
+        owner.refresh_from_db()
+        self.assertTrue(owner.is_owner)
+
     @patch("customer_activity.authentication.CustomerGoogleSessionView._exchange_code")
     @patch("customer_activity.authentication.confirmed_google_identity", return_value=True)
     @patch("customer_activity.authentication.SupabaseJWTAuthentication.verified_identity")
@@ -162,7 +188,19 @@ class CustomerActivityTests(TestCase):
         owner.refresh_from_db()
         self.assertEqual(owner.role, CustomUser.Role.SHOP_OWNER)
         identity.return_value = (uuid4(), owner.email, {"app_metadata": {"provider": "google"}})
-        self.assertEqual(self.client.post(url).status_code, 403)
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("code", response.json())
+
+        owner.supabase_user_id = None
+        owner.set_password("isolated-existing-owner-password")
+        owner.save(update_fields=["supabase_user_id", "password"])
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["code"], "existing_owner_link_required")
+        owner.refresh_from_db()
+        self.assertIsNone(owner.supabase_user_id)
+        self.assertEqual(owner.role, CustomUser.Role.SHOP_OWNER)
 
     @override_settings(SUPABASE_URL="https://auth.example.test", CUSTOMER_OAUTH_SUPABASE_KEY="fixture",
                        CUSTOMER_OAUTH_REDIRECTS=("http://127.0.0.1:8766/",))
@@ -206,6 +244,37 @@ class CustomerActivityTests(TestCase):
         other.credentials(HTTP_AUTHORIZATION=f"Customer {customer_session(self.other)}")
         self.assertEqual(other.get(uri).json()["full_name"], "")
         self.assertEqual(APIClient().patch(uri, {"full_name": "Unauthenticated"}, format="json").status_code, 401)
+
+    @patch("customer_activity.authentication.CustomerGoogleSessionView._exchange_code")
+    @patch("customer_activity.authentication.confirmed_google_identity", return_value=True)
+    @patch("customer_activity.authentication.SupabaseJWTAuthentication.verified_identity")
+    def test_secure_customer_link_requires_google_proof_and_password(self, identity, _, _exchange):
+        owner = CustomUser.objects.create_user(
+            username="legacy", email="legacy@example.test", role=CustomUser.Role.SHOP_OWNER,
+            password="Fixture-password-123",
+        )
+        subject = uuid4()
+        identity.return_value = (subject, owner.email, {"app_metadata": {"provider": "google"}})
+        url = "/api/customer/session/google/"
+        client = APIClient()
+        challenge = client.post(url, secure=True).json()["link_challenge"]
+        body = {"link_challenge": challenge, "existing_password": "Fixture-password-123"}
+        self.assertEqual(client.post(url, body, format="json").status_code, 403)
+        for update in ({"existing_password": "wrong"}, {"link_challenge": challenge + "x"}):
+            self.assertEqual(client.post(url, {**body, **update}, secure=True, format="json").status_code, 403)
+        owner.refresh_from_db()
+        self.assertIsNone(owner.supabase_user_id)
+        result = client.post(url, body, secure=True, format="json")
+        self.assertEqual(result.status_code, 200)
+        owner.refresh_from_db()
+        self.assertEqual(owner.supabase_user_id, subject)
+        self.assertTrue(owner.is_owner)
+        self.assertEqual(client.post(url, body, secure=True, format="json").status_code, 403)
+        # The identity mock only applies to the Google exchange.
+        identity.return_value = None
+        client.credentials(HTTP_AUTHORIZATION=f"Customer {result.json()['access']}")
+        self.assertEqual(client.get("/api/customer/session/").status_code, 200)
+        self.assertEqual(client.get("/api/profile/").status_code, 401)
 
     @patch("customer_activity.authentication.CustomerGoogleSessionView._exchange_code")
     @patch("customer_activity.authentication.confirmed_google_identity", return_value=True)

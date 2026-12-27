@@ -14,6 +14,7 @@ from rest_framework.response import Response
 
 from accounts.models import CustomUser, Notification, Shop
 from products.models import Product
+from products.serializers import _get_display_image_url
 from shops.models import Offer
 
 
@@ -62,7 +63,8 @@ def _shop_payload(shop: Shop, *, lat: float | None = None, lng: float | None = N
     }
 
 
-def _product_payload(product: Product):
+def _product_payload(product: Product, request):
+    image_url = _get_display_image_url(product, request)
     price = float(product.selling_price or 0)
     mrp = float(product.mrp or 0)
     discount_pct = 0
@@ -78,7 +80,7 @@ def _product_payload(product: Product):
         "mrp": float(mrp),
         "discountPct": discount_pct,
         "stock": int(float(product.stock_quantity or 0)),
-        "imageUrls": [product.image_url] if product.image_url else [],
+        "imageUrls": [image_url] if image_url else [],
         "barcode": product.barcode or str(product.id),
         "description": product.description,
         "featured": bool(product.status == Product.Status.PUBLISHED),
@@ -231,7 +233,8 @@ def products_list_compat(request):
     query = request.query_params.get("search")
     if query:
         qs = qs.filter(Q(name__icontains=query) | Q(description__icontains=query) | Q(category__icontains=query))
-    return Response([_product_payload(product) for product in qs.order_by("-created_at")])
+    qs = qs.select_related("shop").prefetch_related("images")
+    return Response([_product_payload(product, request) for product in qs.order_by("-created_at")])
 
 
 @api_view(["GET"])
@@ -248,7 +251,7 @@ def products_lookup_barcode_compat(request):
     product = qs.first()
     if not product:
         return Response({"found": False, "message": "No product matched barcode."}, status=404)
-    return Response({"found": True, "product": _product_payload(product), "message": "Product found."})
+    return Response({"found": True, "product": _product_payload(product, request), "message": "Product found."})
 
 
 @api_view(["POST"])
@@ -265,7 +268,7 @@ def products_recognize_compat(request):
         return Response({"success": False, "message": "No products are available for recognition."}, status=404)
     return Response({
         "success": True,
-        "product": _product_payload(product),
+        "product": _product_payload(product, request),
         "message": "Product recognized with high confidence.",
     })
 

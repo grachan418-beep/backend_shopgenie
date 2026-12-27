@@ -10,12 +10,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "")
-DEBUG = os.getenv("DJANGO_DEBUG", "True").lower() == "true"
+DEBUG = os.getenv("DJANGO_DEBUG", "False").lower() == "true"
+if DEBUG and os.getenv("SHOPGENIE_CLOUD") == "1":
+    raise ImproperlyConfigured("Disable debug mode for cloud hosting.")
 if not SECRET_KEY or SECRET_KEY.startswith("YOUR_") or SECRET_KEY == "change-me":
     raise ImproperlyConfigured(
         "DJANGO_SECRET_KEY must be configured with a non-placeholder value."
     )
-ALLOWED_HOSTS = [h for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,10.0.2.2").split(",") if h]
+ALLOWED_HOSTS = [h for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,10.0.2.2" if DEBUG else "").split(",") if h]
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -39,6 +41,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "shopgenie.middleware.DatabaseAvailabilityMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
@@ -87,6 +90,7 @@ if DATABASE_URL:
             "CONN_MAX_AGE": 0,
             "DISABLE_SERVER_SIDE_CURSORS": True,
             "OPTIONS": {
+                "connect_timeout": 8,
                 "sslmode": database_options.get(
                     "sslmode", [os.getenv("DB_SSLMODE", "require")]
                 )[0],
@@ -101,9 +105,9 @@ else:
             "NAME": (BASE_DIR / os.getenv("DB_NAME", "db.sqlite3")) if DB_ENGINE.endswith("sqlite3") else os.getenv("DB_NAME", "shopgenie_dev"),
             "USER": os.getenv("DB_USER", ""),
             "PASSWORD": os.getenv("DB_PASSWORD", ""),
-            "HOST": os.getenv("DB_HOST", "localhost"),
+            "HOST": os.getenv("DB_HOST", "localhost" if DEBUG else ""),
             "PORT": os.getenv("DB_PORT", "5432"),
-            "OPTIONS": {"sslmode": os.getenv("DB_SSLMODE", "require")} if DB_ENGINE.endswith("postgresql") else {},
+            "OPTIONS": {"sslmode": os.getenv("DB_SSLMODE", "require"), "connect_timeout": 8} if DB_ENGINE.endswith("postgresql") else {},
         }
     }
 
@@ -139,16 +143,36 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+SUPABASE_MEDIA_BUCKET = os.getenv("SUPABASE_MEDIA_BUCKET", "").strip()
+SUPABASE_STORAGE_KEY = os.getenv("SUPABASE_STORAGE_KEY", "").strip()
+if os.getenv("REQUIRE_PRIVATE_MEDIA") == "1" and not SUPABASE_MEDIA_BUCKET:
+    raise ImproperlyConfigured("Private media storage is required.")
+if SUPABASE_MEDIA_BUCKET:
+    if not SUPABASE_STORAGE_KEY:
+        raise ImproperlyConfigured("Private storage requires a server credential.")
+    STORAGES = {
+        "default": {"BACKEND": "shopgenie.storage.PrivateMediaStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
+if not DEBUG:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = True
+    SECURE_HSTS_SECONDS = 3600
+    if os.getenv("TRUST_HTTPS_PROXY") == "1":
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # CORS configuration
-cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173")
+cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173" if DEBUG else "")
 if cors_origins_env:
     CORS_ALLOWED_ORIGINS = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
 else:
+    CORS_ALLOWED_ORIGINS = []
     CORS_ALLOW_ALL_ORIGINS = DEBUG
 
 REST_FRAMEWORK = {
+    "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "accounts.authentication.SupabaseJWTAuthentication",
         "accounts.authentication.WorkerJWTAuthentication",
@@ -170,6 +194,7 @@ REST_FRAMEWORK = {
         "password_reset": "5/hour",
         "password_reset_email": "5/hour",
         "developer_login": "5/min",
+        "product_scan": "30/min",
     },
 }
 
@@ -229,6 +254,40 @@ SIMPLE_JWT = {
 }
 
 # AI Scanning Service Configuration
-AI_SERVICE_URL = os.getenv("AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
+AI_SERVICE_URL = os.getenv("AI_SERVICE_URL", "http://127.0.0.1:8001" if DEBUG else "").rstrip("/")
 AI_INTERNAL_KEY = os.getenv("AI_INTERNAL_KEY", "")
 AI_TIMEOUT_SECONDS = int(os.getenv("AI_TIMEOUT_SECONDS", "30"))
+AI_MIN_CONFIDENCE = float(os.getenv("AI_MIN_CONFIDENCE", "0.75"))
+if not 0 < AI_MIN_CONFIDENCE <= 1:
+    raise ImproperlyConfigured("Set AI_MIN_CONFIDENCE between 0 and 1.")
+if not DEBUG:
+    scanner = urlparse(AI_SERVICE_URL)
+    if (not AI_INTERNAL_KEY or scanner.scheme != "https" or not scanner.hostname
+            or scanner.username or scanner.path or scanner.query or scanner.fragment):
+        raise ImproperlyConfigured("Configure an HTTPS scanner and an internal API key.")
+    if DATABASES["default"]["ENGINE"].endswith("sqlite3"):
+        raise ImproperlyConfigured("Production requires PostgreSQL.")
+    if DATABASES["default"]["OPTIONS"]["sslmode"] not in {"require", "verify-ca", "verify-full"}:
+        raise ImproperlyConfigured("Production PostgreSQL connections require TLS.")
+    if not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
+        raise ImproperlyConfigured("Set explicit production hosts.")
+    if os.getenv("SHOPGENIE_CLOUD") == "1":
+        from ipaddress import ip_address
+
+        def public_host(host):
+            if not host or "." not in host or host.endswith((".localhost", ".local", ".invalid")):
+                return False
+            try:
+                return ip_address(host).is_global
+            except ValueError:
+                return True
+
+        hosts = [*ALLOWED_HOSTS, scanner.hostname, DATABASES["default"]["HOST"],
+                 urlparse(SUPABASE_URL).hostname, *(urlparse(o).hostname for o in CORS_ALLOWED_ORIGINS)]
+        if not DATABASE_URL or not all(public_host(h) for h in hosts):
+            raise ImproperlyConfigured("Cloud hosting requires explicit external origins.")
+        DATABASES["default"]["OPTIONS"].update(sslmode="verify-full", sslrootcert="system")
+        if not SUPABASE_MEDIA_BUCKET or not CUSTOMER_OAUTH_SUPABASE_KEY or not CUSTOMER_OAUTH_REDIRECTS:
+            raise ImproperlyConfigured("Configure cloud media and Customer Google authentication.")
+        if len(AI_INTERNAL_KEY) < 32 or urlparse(SUPABASE_URL).scheme != "https":
+            raise ImproperlyConfigured("Configure a strong scanner key and HTTPS Supabase.")

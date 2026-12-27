@@ -1,0 +1,383 @@
+.dev-console {
+  --console-bg: #f3f5f9;
+  --console-surface: #ffffff;
+  --console-subtle: #f8fafc;
+  --console-border: #e2e8f0;
+  --console-text: #172033;
+  --console-muted: #64748b;
+  --console-accent: #4f46e5;
+  min-height: 100vh;
+  background: var(--console-bg);
+  color: var(--console-text);
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+.dev-console.bg-slate-950 {
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+  background: var(--console-bg);
+}
+
+.dev-console.text-slate-100 {
+  color: var(--console-text);
+}
+
+.dev-console > header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: 64px;
+  flex: 0 0 64px;
+  padding-inline: clamp(1rem, 2.4vw, 2.5rem);
+  background: rgba(255, 255, 255, 0.96);
+  border-color: var(--console-border);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  backdrop-filter: blur(12px);
+}
+
+.dev-console-workspace {
+  height: calc(100vh - 64px);
+  min-height: calc(100vh - 64px);
+  flex: 1 1 auto;
+}
+
+.dev-console .dev-console-sidebar {
+  position: sticky;
+  top: 64px;
+  width: 16rem;
+  min-width: 16rem;
+  flex: 0 0 16rem;
+  height: calc(100vh - 64px);
+  padding: 1.25rem 1rem;
+  background: var(--console-surface);
+  border-color: var(--console-border);
+}
+
+.dev-console-sidebar nav {
+  gap: 1.5rem;
+}
+
+.dev-console-sidebar nav > div > div:first-child {
+  margin-bottom: 0.625rem;
+  color: #64748b !important;
+  font-size: 0.64rem;
+  letter-spacing: 0.12em;
+}
+
+.dev-console-sidebar nav button:not([class*="bg-indigo-600"]) {
+  color: #475569 !important;
+}
+
+.dev-console-sidebar nav button:not([class*="bg-indigo-600"]):hover {
+  color: #0f172a !important;
+}
+
+.dev-console-sidebar nav button {
+  min-height: 40px;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.625rem;
+  font-size: 0.78rem;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.dev-console .dev-console-sidebar nav button[class*="bg-indigo-600"] {
+  background: #eef2ff;
+  color: #4338ca;
+  box-shadow: inset 3px 0 #4f46e5;
+}
+
+.dev-console .dev-console-sidebar nav button[class*="bg-indigo-600"] svg {
+  color: #4f46e5;
+}
+
+.dev-console .dev-console-sidebar nav button[class*="bg-indigo-600"]:hover {
+  background: #e0e7ff;
+}
+
+.dev-console .dev-console-sidebar nav button:not([class*="bg-indigo-600"]):hover {
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+.dev-console-sidebar > div:last-child {
+  padding-top: 1rem;
+  border-color: var(--console-border);
+}
+
+.dev-console-sidebar > div:last-child > div {
+  padding: 0.875rem;
+  border-color: var(--console-border);
+  border-radius: 0.75rem;
+  background: var(--console-subtle);
+}
+
+.dev-console-content {
+  padding: clamp(1.25rem, 2.3vw, 2.25rem);
+  background: var(--console-bg);
+  overscroll-behavior: contain;
+}
+
+.dev-console-content-inner {
+  width: 100%;
+  max-width: none;
+  margin-inline: auto;
+}
+
+.dev-console main > div > div:first-child {
+  border-color: var(--console-border);
+}
+
+.dev-console h1,
+.dev-console h2,
+.dev-console h3,
+.dev-console h4 {
+  letter-spacing: -0.02em;
+}
+
+.dev-console h1,
+.dev-console h2 {
+  font-size: clamp(1.15rem, 1.4vw, 1.35rem);
+  line-height: 1.4;
+}
+
+.dev-console button,
+.dev-console input,
+.dev-console select,
+.dev-console textarea {
+  font-family: inherit;
+}
+
+.dev-console button {
+  cursor: pointer;
+}
+
+.dev-console button:disabled {
+  cursor: not-allowed;
+}
+
+.dev-console input,
+.dev-console select,
+.dev-console textarea {
+  min-height: 38px;
+  border-color: #d7deea;
+  border-radius: 0.625rem;
+  background-color: #fff;
+  color: #1e293b;
+  font-size: 0.8rem;
+}
+
+.dev-console input::placeholder,
+.dev-console textarea::placeholder {
+  color: #94a3b8;
+}
+
+.dev-console input:focus,
+.dev-console select:focus,
+.dev-console textarea:focus {
+  border-color: #818cf8;
+  outline: 0;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12);
+}
+
+.dev-console table {
+  min-width: 860px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.dev-console thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: 0.85rem;
+  padding-bottom: 0.85rem;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 0.66rem;
+  letter-spacing: 0.075em;
+  white-space: nowrap;
+}
+
+.dev-console tbody td {
+  padding-top: 0.8rem;
+  padding-bottom: 0.8rem;
+  border-color: #edf0f5;
+  vertical-align: middle;
+}
+
+.dev-console tbody tr {
+  background-color: #fff;
+  transition: background-color 120ms ease;
+}
+
+.dev-console tbody tr:hover {
+  background-color: #f8faff;
+}
+
+.dev-console [class*="bg-slate-950"] {
+  background-color: var(--console-subtle);
+}
+
+.dev-console [class*="bg-slate-900"] {
+  background-color: var(--console-surface);
+}
+
+.dev-console [class*="bg-slate-800"] {
+  background-color: #f1f4f9;
+}
+
+.dev-console [class*="bg-slate-700"]:hover {
+  background-color: #e8edf5;
+}
+
+.dev-console [class*="border-slate-800"],
+.dev-console [class*="border-slate-700"] {
+  border-color: var(--console-border);
+}
+
+.dev-console [class*="divide-slate-800"] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #edf0f5;
+}
+
+.dev-console .text-white,
+.dev-console [class*="text-slate-100"],
+.dev-console [class*="text-slate-200"],
+.dev-console [class*="text-slate-300"] {
+  color: #1e293b;
+}
+
+.dev-console [class*="text-slate-400"],
+.dev-console [class*="text-slate-500"],
+.dev-console [class*="text-slate-600"] {
+  color: var(--console-muted);
+}
+
+.dev-console [class*="text-indigo-300"],
+.dev-console [class*="text-indigo-400"] {
+  color: #4f46e5;
+}
+
+.dev-console [class*="text-emerald-300"],
+.dev-console [class*="text-emerald-400"] {
+  color: #047857;
+}
+
+.dev-console [class*="text-amber-300"],
+.dev-console [class*="text-amber-400"] {
+  color: #b45309;
+}
+
+.dev-console [class*="text-rose-300"],
+.dev-console [class*="text-rose-400"],
+.dev-console [class*="text-red-300"],
+.dev-console [class*="text-red-400"] {
+  color: #be123c;
+}
+
+.dev-console [class*="text-sky-400"] {
+  color: #0369a1;
+}
+
+.dev-console [class*="text-purple-400"] {
+  color: #7e22ce;
+}
+
+.dev-console [class*="bg-rose-950"],
+.dev-console [class*="bg-red-950"] {
+  background-color: #fff1f2;
+}
+
+.dev-console [class*="bg-amber-950"] {
+  background-color: #fffbeb;
+}
+
+.dev-console [class*="bg-emerald-950"] {
+  background-color: #ecfdf5;
+}
+
+.dev-console [class*="bg-indigo-950"] {
+  background-color: #eef2ff;
+}
+
+.dev-console [class*="border-rose-800"],
+.dev-console [class*="border-red-800"] {
+  border-color: #fecdd3;
+}
+
+.dev-console [class*="border-amber-800"] {
+  border-color: #fde68a;
+}
+
+.dev-console [class*="border-emerald-800"] {
+  border-color: #a7f3d0;
+}
+
+.dev-console [class*="bg-indigo-"].text-white,
+.dev-console [class*="bg-emerald-"].text-white,
+.dev-console [class*="bg-amber-"].text-white,
+.dev-console [class*="bg-rose-"].text-white,
+.dev-console [class*="bg-red-"].text-white,
+.dev-console [class*="bg-sky-"].text-white {
+  color: #fff;
+}
+
+.dev-console .rounded-xl,
+.dev-console .rounded-2xl {
+  border-radius: 0.75rem;
+}
+
+.dev-console main [class*="shadow-lg"],
+.dev-console main [class*="shadow-xl"] {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.035);
+}
+
+.dev-console main .grid > div[class*="border"] {
+  border-radius: 0.875rem;
+}
+
+.dev-console [class*="bg-indigo-600"].text-white {
+  background-color: #4f46e5;
+}
+
+.dev-console [class*="bg-indigo-600"].text-white:hover {
+  background-color: #4338ca;
+}
+
+.dev-console .dev-console-sidebar nav button[class*="bg-indigo-600"]:hover {
+  background-color: #e0e7ff;
+}
+
+.dev-console .fixed.inset-0 > div[class*="bg-slate-900"] {
+  max-height: min(90vh, 900px);
+  overflow-y: auto;
+}
+
+@media (min-width: 1600px) {
+  .dev-console-content {
+    padding-inline: clamp(2.5rem, 3vw, 4.5rem);
+  }
+}
+
+@media (max-width: 767px) {
+  .dev-console > header {
+    padding-inline: 0.875rem;
+  }
+
+  .dev-console-content {
+    padding: 1rem;
+  }
+
+  .dev-console [class*="overflow-x-auto"] {
+    overscroll-behavior-x: contain;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dev-console *,
+  .dev-console *::before,
+  .dev-console *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
